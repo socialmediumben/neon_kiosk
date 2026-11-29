@@ -925,6 +925,34 @@ app.delete('/api/gameroom-media/:id', async (req, res) => {
         const { id } = req.params;
         if (!id) {
             return res.status(400).json({ success: false, error: 'Media ID is required.' });
+        }
+
+        // Forward to Google Apps Script Web App
+        let asResult = null;
+        try {
+            const appsScriptRes = await fetch('https://script.google.com/macros/s/AKfycbw8sI54Tsza9NwwLd-Id3DgGBg69L4N0VxwSp9d3_dryLdSB5CvmPGtPpzt2uymKRjwcQ/exec', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    action: 'delete_gameroom_media',
+                    source: 'Game_Room_Media',
+                    id
+                })
+            });
+            asResult = await appsScriptRes.json();
+        } catch (asErr) {
+            console.warn('[Game Room Media] Apps script delete warning:', asErr.message);
+        }
+
+        const items = getStoredGameRoomMedia().filter(i => i.id !== id && i.fileId !== id);
+        saveStoredGameRoomMedia(items);
+
+        res.json({ success: true, result: asResult });
+    } catch (err) {
+        console.error('[Game Room Media] DELETE error:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
 
 // ==========================================
 // GAME ROOM CUSTOM PRESETS
@@ -1049,29 +1077,6 @@ app.delete('/api/gameroom-presets/:id', (req, res) => {
         res.json({ success: true, id });
     } catch (err) {
         console.error('[Game Room Presets] DELETE error:', err);
-        res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-        }
-
-        // Forward to Google Apps Script Web App
-        const appsScriptRes = await fetch('https://script.google.com/macros/s/AKfycbw8sI54Tsza9NwwLd-Id3DgGBg69L4N0VxwSp9d3_dryLdSB5CvmPGtPpzt2uymKRjwcQ/exec', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                action: 'delete_gameroom_media',
-                id
-            })
-        });
-
-        const asResult = await appsScriptRes.json();
-        const items = getStoredGameRoomMedia().filter(i => i.id !== id && i.fileId !== id);
-        saveStoredGameRoomMedia(items);
-
-        res.json({ success: true, result: asResult });
-    } catch (err) {
-        console.error('[Game Room Media] DELETE error:', err);
         res.status(500).json({ success: false, error: err.message });
     }
 });
