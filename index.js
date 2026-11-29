@@ -925,6 +925,134 @@ app.delete('/api/gameroom-media/:id', async (req, res) => {
         const { id } = req.params;
         if (!id) {
             return res.status(400).json({ success: false, error: 'Media ID is required.' });
+
+// ==========================================
+// GAME ROOM CUSTOM PRESETS
+// ==========================================
+const GAMEROOM_PRESETS_FILE = path.join(__dirname, 'gameroom_presets.json');
+
+function getStoredGameRoomPresets() {
+    try {
+        if (fs.existsSync(GAMEROOM_PRESETS_FILE)) {
+            const data = fs.readFileSync(GAMEROOM_PRESETS_FILE, 'utf-8');
+            const parsed = JSON.parse(data);
+            return Array.isArray(parsed) ? parsed : [];
+        }
+    } catch (err) {
+        console.warn('[Game Room Presets] Error reading gameroom_presets.json:', err.message);
+    }
+    return [];
+}
+
+function saveStoredGameRoomPresets(presets) {
+    try {
+        fs.writeFileSync(GAMEROOM_PRESETS_FILE, JSON.stringify(presets, null, 2), 'utf-8');
+        return true;
+    } catch (err) {
+        console.warn('[Game Room Presets] Error writing gameroom_presets.json:', err.message);
+        return false;
+    }
+}
+
+app.get('/api/gameroom-presets', (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const { cardId, dev, scope } = req.query;
+        let presets = getStoredGameRoomPresets();
+
+        const cleanCard = cardId ? String(cardId).trim() : '';
+        const normCard = cleanCard ? (normalizeNfcTapCard(cleanCard) || cleanCard) : '';
+        const isDev = dev === 'true';
+
+        presets = presets.filter(preset => {
+            const isPrivate = preset.visibility === 'private';
+            const itemTokens = (preset.cardId || '').split(/[,;\s]+/).map(t => normalizeNfcTapCard(t.trim()) || t.trim());
+            const isOwner = Boolean(cleanCard && (itemTokens.includes(cleanCard) || itemTokens.includes(normCard) || preset.cardId === cleanCard || preset.cardId === normCard));
+
+            if (scope === 'mine') {
+                return isOwner;
+            }
+            if (isPrivate) {
+                return isOwner || isDev;
+            }
+            return true;
+        });
+
+        res.json({ success: true, count: presets.length, presets });
+    } catch (err) {
+        console.error('[Game Room Presets] GET error:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.post('/api/gameroom-presets', (req, res) => {
+    try {
+        const {
+            id, name, description, lightingName, lightingHex, brightness,
+            windowMedia, windowMediaUrl, frameMedia, frameMediaUrl, tableMedia, tableMediaUrl,
+            tag, cardId, uploaderName, visibility
+        } = req.body || {};
+
+        if (!name || !name.trim()) {
+            return res.status(400).json({ success: false, error: 'Preset name is required.' });
+        }
+
+        const presetId = (id && String(id).trim()) || `preset_${Date.now()}`;
+        const newPreset = {
+            id: presetId,
+            name: name.trim(),
+            description: description ? description.trim() : '',
+            lightingName: lightingName ? lightingName.trim() : 'Custom Chamber Lighting',
+            lightingHex: lightingHex || '#f59e0b',
+            brightness: Number(brightness) || 80,
+            windowMedia: windowMedia || 'Custom Window Atmosphere',
+            windowMediaUrl: windowMediaUrl || '',
+            frameMedia: frameMedia || 'Custom Picture Frame',
+            frameMediaUrl: frameMediaUrl || '',
+            tableMedia: tableMedia || 'Custom Tabletop Battlemap',
+            tableMediaUrl: tableMediaUrl || '',
+            tag: tag ? tag.trim() : 'Custom',
+            cardId: cardId ? String(cardId).trim() : '',
+            uploaderName: uploaderName ? uploaderName.trim() : 'Member',
+            visibility: (visibility === 'private') ? 'private' : 'public',
+            isCustom: true,
+            createdAt: new Date().toISOString()
+        };
+
+        const presets = getStoredGameRoomPresets();
+        const existingIdx = presets.findIndex(p => p.id === presetId);
+        if (existingIdx >= 0) {
+            presets[existingIdx] = newPreset;
+        } else {
+            presets.unshift(newPreset);
+        }
+
+        saveStoredGameRoomPresets(presets);
+        console.log(`[Game Room Presets] Saved preset "${newPreset.name}" (${newPreset.visibility}) by ${newPreset.uploaderName}`);
+        res.json({ success: true, preset: newPreset });
+    } catch (err) {
+        console.error('[Game Room Presets] POST error:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.delete('/api/gameroom-presets/:id', (req, res) => {
+    try {
+        const { id } = req.params;
+        if (!id) {
+            return res.status(400).json({ success: false, error: 'Preset ID is required.' });
+        }
+
+        const presets = getStoredGameRoomPresets().filter(p => p.id !== id);
+        saveStoredGameRoomPresets(presets);
+        console.log(`[Game Room Presets] Deleted preset "${id}"`);
+        res.json({ success: true, id });
+    } catch (err) {
+        console.error('[Game Room Presets] DELETE error:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
         }
 
         // Forward to Google Apps Script Web App
