@@ -883,6 +883,8 @@ app.post('/api/gameroom-media', async (req, res) => {
                 targetScreen: targetScreen || 'table',
                 visibility: effectiveVisibility,
                 file: fileData,
+                image: fileData,
+                data: fileData,
                 fileName: fileName || '',
                 mimeType: mimeType || 'image/jpeg',
                 timestamp: new Date().toISOString()
@@ -890,11 +892,25 @@ app.post('/api/gameroom-media', async (req, res) => {
         });
 
         const asResult = await appsScriptRes.json();
-        if (asResult.status === 'success' && asResult.item) {
+        if (asResult && (asResult.status === 'success' || asResult.success)) {
+            const item = asResult.item || {
+                id: asResult.fileId || `media_${Date.now()}`,
+                fileId: asResult.fileId || '',
+                cardId: cardId ? String(cardId).trim() : (asResult.cardId || ''),
+                uploaderName: uploaderName || '',
+                title: title || (fileName ? fileName.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ') : 'Custom Battlemap'),
+                type: type || 'map',
+                targetScreen: targetScreen || 'table',
+                visibility: effectiveVisibility,
+                url: asResult.url || '',
+                downloadUrl: asResult.downloadUrl || asResult.url || '',
+                timestamp: new Date().toISOString()
+            };
             const items = getStoredGameRoomMedia();
-            items.unshift(asResult.item);
+            items.unshift(item);
             saveStoredGameRoomMedia(items);
-            return res.json({ success: true, item: asResult.item });
+            console.log(`[Game Room Media] Uploaded and logged: "${item.title}" (${item.url})`);
+            return res.json({ success: true, item });
         } else {
             return res.status(500).json({ success: false, error: asResult.message || 'Google Drive upload failed.' });
         }
