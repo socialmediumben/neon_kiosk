@@ -2347,7 +2347,8 @@ const SANDBOX_MEMBER_RECORD = {
             { id: "121", name: "Buddy Bucks", value: "175" },
             { id: "122", name: "XP", value: "420" },
             { id: "123", name: "Board Member", value: "true" },
-            { id: "125", name: "Volunteer Hours", value: "25.0" }
+            { id: "125", name: "Volunteer Hours", value: "25.0" },
+            { id: "126", name: "Volunteer", value: "true" }
         ]
     }
 };
