@@ -745,9 +745,12 @@ async function syncGameRoomMediaFromSheet(force = false) {
 
                     const stored = getStoredGameRoomMedia();
                     const map = new Map();
-                    if (!force) {
-                        stored.forEach(item => { if (item && (item.fileId || item.url)) map.set(item.fileId || item.url, item); });
-                    }
+                    // Always retain locally stored items so newly uploaded media is never wiped out
+                    stored.forEach(item => {
+                        if (item && (item.fileId || item.url || item.id)) {
+                            map.set(item.fileId || item.url || item.id, item);
+                        }
+                    });
 
                     for (let i = 1; i < lines.length; i++) {
                         const row = lines[i].match(/(".*?"|[^",]+)(?=\s*,|\s*$)/g);
