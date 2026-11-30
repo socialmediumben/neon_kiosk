@@ -1731,6 +1731,12 @@ app.get('/api/activities', async (req, res) => {
             });
         }
 
+        // Always exclude Store Self-Checkout from activities reports
+        filtered = filtered.filter(a => {
+            const subj = (a['Activity Subject'] || '').trim().toLowerCase();
+            return !subj.startsWith('store self-checkout') && !subj.includes('store self-checkout');
+        });
+
         return res.json({
             searchResults: filtered,
             pagination: {
@@ -1855,6 +1861,12 @@ app.get('/api/activities', async (req, res) => {
             'Activity Note': item['Activity Note'] || ''
         }));
 
+        // Always exclude Store Self-Checkout from activities reports
+        searchResults = searchResults.filter(item => {
+            const subj = (item['Activity Subject'] || '').trim().toLowerCase();
+            return !subj.startsWith('store self-checkout') && !subj.includes('store self-checkout');
+        });
+
         if (reportType === 'staff-activity') {
             searchResults = searchResults.filter(item => {
                 const subject = item['Activity Subject'] || '';
@@ -1879,7 +1891,11 @@ app.get('/api/activities', async (req, res) => {
 });
 
 // Compile HTML email report helper
-const compileEmailHTML = (activities) => {
+const compileEmailHTML = (rawActivities) => {
+    const activities = (rawActivities || []).filter(a => {
+        const subj = (a['Activity Subject'] || '').trim().toLowerCase();
+        return !subj.startsWith('store self-checkout') && !subj.includes('store self-checkout');
+    });
     const total = activities.length;
     const completed = activities.filter(a => a.Status.toLowerCase() === 'completed').length;
     const pending = activities.filter(a => a.Status.toLowerCase() === 'pending' || a.Status.toLowerCase() === 'in progress').length;
