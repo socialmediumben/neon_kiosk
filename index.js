@@ -1890,6 +1890,26 @@ app.get('/api/activities', async (req, res) => {
     }
 });
 
+function formatDateToMMDDYY(dateStr) {
+    if (!dateStr || typeof dateStr !== 'string') return dateStr || '';
+    const clean = dateStr.trim();
+    if (/^\d{2}-\d{2}-\d{2}$/.test(clean)) return clean;
+    let d;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+        d = new Date(clean + 'T00:00:00');
+    } else if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(clean)) {
+        const [m, day, y] = clean.split('/');
+        d = new Date(parseInt(y, 10), parseInt(m, 10) - 1, parseInt(day, 10));
+    } else {
+        d = new Date(clean);
+    }
+    if (isNaN(d.getTime())) return dateStr;
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const yy = String(d.getFullYear()).slice(-2);
+    return `${mm}-${dd}-${yy}`;
+}
+
 // Compile HTML email report helper
 const compileEmailHTML = (rawActivities) => {
     const activities = (rawActivities || []).filter(a => {
@@ -1932,7 +1952,7 @@ const compileEmailHTML = (rawActivities) => {
 
             tableRows += `
                 <tr style="border-bottom: 1px solid #e5e5ea;">
-                    <td style="padding: 10px; font-size: 13px; color: ${dateColor}; font-weight: ${dateWeight};">${a['Activity Date']}</td>
+                    <td style="padding: 10px; font-size: 13px; color: ${dateColor}; font-weight: ${dateWeight};">${formatDateToMMDDYY(a['Activity Date'])}</td>
                     <td style="padding: 10px; font-size: 13px; color: #1c1c1e; font-weight: bold;">${a['Activity Subject']}</td>
                     <td style="padding: 10px; font-size: 13px; color: #48484a;">${a['Activity Type']}</td>
                     <td style="padding: 10px; font-size: 13px; color: #48484a;">Member #${a['Client ID']}</td>
