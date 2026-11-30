@@ -985,10 +985,45 @@ function saveStoredGameRoomPresets(presets) {
     }
 }
 
-app.get('/api/gameroom-presets', (req, res) => {
+let lastPresetsSyncTime = 0;
+async function syncGameRoomPresetsFromSheet(force = false) {
+    const now = Date.now();
+    if (!force && (now - lastPresetsSyncTime < 30000)) return;
+    lastPresetsSyncTime = now;
+
+    try {
+        const appsScriptRes = await fetch(`https://script.google.com/macros/s/AKfycbw8sI54Tsza9NwwLd-Id3DgGBg69L4N0VxwSp9d3_dryLdSB5CvmPGtPpzt2uymKRjwcQ/exec?action=gameroom_presets&all=true&t=${now}`);
+        if (appsScriptRes.ok) {
+            const asData = await appsScriptRes.json();
+            if (asData && Array.isArray(asData.presets)) {
+                const stored = getStoredGameRoomPresets();
+                const map = new Map();
+                stored.forEach(p => { if (p && p.id) map.set(p.id, p); });
+                asData.presets.forEach(p => {
+                    if (p && p.id) {
+                        map.set(p.id, { ...(map.get(p.id) || {}), ...p });
+                    }
+                });
+                const merged = Array.from(map.values()).sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+                saveStoredGameRoomPresets(merged);
+            }
+        }
+    } catch (err) {
+        console.warn('[Game Room Presets] Sheet sync error:', err.message);
+    }
+}
+
+app.get('/api/gameroom-presets', async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-        const { cardId, dev, scope } = req.query;
+        const { cardId, dev, scope, refresh } = req.query;
+
+        if (refresh === 'true' || getStoredGameRoomPresets().length === 0) {
+            await syncGameRoomPresetsFromSheet(true);
+        } else {
+            syncGameRoomPresetsFromSheet(false).catch(() => {});
+        }
+
         let presets = getStoredGameRoomPresets();
 
         const cleanCard = cardId ? String(cardId).trim() : '';
@@ -1060,6 +1095,17 @@ app.post('/api/gameroom-presets', (req, res) => {
 
         saveStoredGameRoomPresets(presets);
         console.log(`[Game Room Presets] Saved preset "${newPreset.name}" (${newPreset.visibility}) by ${newPreset.uploaderName}`);
+
+        // Asynchronously forward to Google Apps Script for permanent Google Sheet persistence
+        fetch('https://script.google.com/macros/s/AKfycbw8sI54Tsza9NwwLd-Id3DgGBg69L4N0VxwSp9d3_dryLdSB5CvmPGtPpzt2uymKRjwcQ/exec', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                action: 'save_gameroom_preset',
+                ...newPreset
+            })
+        }).catch(e => console.warn('[Game Room Presets] Apps Script save sync error:', e.message));
+
         res.json({ success: true, preset: newPreset });
     } catch (err) {
         console.error('[Game Room Presets] POST error:', err);
@@ -1077,6 +1123,17 @@ app.delete('/api/gameroom-presets/:id', (req, res) => {
         const presets = getStoredGameRoomPresets().filter(p => p.id !== id);
         saveStoredGameRoomPresets(presets);
         console.log(`[Game Room Presets] Deleted preset "${id}"`);
+
+        // Asynchronously forward deletion to Google Apps Script
+        fetch('https://script.google.com/macros/s/AKfycbw8sI54Tsza9NwwLd-Id3DgGBg69L4N0VxwSp9d3_dryLdSB5CvmPGtPpzt2uymKRjwcQ/exec', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                action: 'delete_gameroom_preset',
+                id
+            })
+        }).catch(e => console.warn('[Game Room Presets] Apps Script delete sync error:', e.message));
+
         res.json({ success: true, id });
     } catch (err) {
         console.error('[Game Room Presets] DELETE error:', err);
