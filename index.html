@@ -806,11 +806,14 @@
             if (welcomeBanner) welcomeBanner.classList.remove('hidden');
 
             const raised = Number(settings.raisedAmount !== undefined ? settings.raisedAmount : (settings.currentAmount || 0));
+            const pledged = Number(settings.pledgedAmount || 0);
+            const totalRaised = raised + pledged;
             const goal = Number(settings.goalAmount || 5000) || 5000;
-            const pct = Math.min(100, Math.round((raised / goal) * 100));
-            const formattedRaised = (raised % 1 !== 0)
-                ? `$${raised.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                : `$${raised.toLocaleString()}`;
+            const pct = Math.min(100, Math.round((totalRaised / goal) * 100));
+            const formattedRaised = (totalRaised % 1 !== 0)
+                ? `$${totalRaised.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                : `$${totalRaised.toLocaleString()}`;
+            const totalSupporters = Number(settings.donorCount || 0) + Number(settings.pledgeCount || 0);
 
             const headline = settings.headline || 'Support Social Medium Makerspace';
             const desc = settings.description || 'Help us expand tool access and keep creativity thriving for all!';
@@ -847,7 +850,7 @@
             if (mGoal) mGoal.textContent = `$${goal.toLocaleString()}`;
             if (mProgress) mProgress.style.width = `${pct}%`;
             if (mPct) mPct.textContent = `${pct}% of Goal Reached`;
-            if (mDonors) mDonors.textContent = `${settings.donorCount || 0} Supporters`;
+            if (mDonors) mDonors.textContent = `${totalSupporters} Supporters`;
             if (mQr) mQr.src = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(formUrl)}`;
             if (mLink) {
                 mLink.href = formUrl;

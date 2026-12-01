@@ -157,7 +157,9 @@ const DEFAULT_APP_SETTINGS = {
         campaignName: 'Giving Tuesday 2026',
         goalAmount: 5000,
         raisedAmount: 0,
+        pledgedAmount: 0,
         donorCount: 0,
+        pledgeCount: 0,
         donationFormUrl: 'https://socialmedium.app.neoncrm.com/donation.jsp?campaign=2&',
         headline: 'Support Social Medium Makerspace',
         description: 'Help us expand tool access, support community workshops, and keep creativity thriving for all!',
@@ -239,14 +241,18 @@ async function syncLiveCampaignStats(impactSettings) {
             const data = await res.json();
             const grandTotal = Number(data.statistics?.grandTotal ?? data.statistics?.donationAmount ?? 0);
             const donationCount = Number(data.statistics?.donationCount ?? 0);
+            const pledgeAmount = Number(data.statistics?.pledgeAmount ?? 0);
+            const pledgeCount = Number(data.statistics?.pledgeCount ?? 0);
             const goal = (typeof data.goal === 'number' && data.goal > 0) ? data.goal : (impactSettings.goalAmount || 5000);
             const stats = {
                 raisedAmount: grandTotal,
+                pledgedAmount: pledgeAmount,
                 donorCount: donationCount,
+                pledgeCount: pledgeCount,
                 goalAmount: goal
             };
             lastCampaignStatsCache = { campaignId, timestamp: now, stats };
-            console.log(`[Neon Kiosk] Synced live stats for campaign ${campaignId}: $${grandTotal} raised (${donationCount} donors)`);
+            console.log(`[Neon Kiosk] Synced live stats for campaign ${campaignId}: $${grandTotal} raised + $${pledgeAmount} pledged (${donationCount} donors, ${pledgeCount} pledges)`);
             return {
                 ...impactSettings,
                 ...stats
