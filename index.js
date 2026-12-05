@@ -2442,7 +2442,8 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         staffNotes: indexField('Staff Notes'),
         minor: indexField('Minor'),
         specialInterests: indexField('Special Interests'),
-        interests: indexField('Interests')
+        interests: indexField('Interests'),
+        customInterests: indexField('Custom Interests')
     };
 
     const missingFields = [];
@@ -2540,6 +2541,7 @@ function toClientParticipant(rec) {
         isMinor: rec.minor === 'Yes',
         specialInterests: rec.specialInterests || [],
         interests: rec.interests,
+        customInterests: rec.customInterests || '',
         totalCheckIns: rec.allCheckIns.length,
         firstCheckInDate: rec.firstCheckInDate || null,
         firstCheckInDateFormatted: rec.firstCheckInDate ? formatISOToMMDDYY(rec.firstCheckInDate) : '',
@@ -2728,6 +2730,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     if (meta.minor?.id) accountOutputFields.push(Number(meta.minor.id));
     if (meta.specialInterests?.id) accountOutputFields.push(Number(meta.specialInterests.id));
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
+    if (meta.customInterests?.id) accountOutputFields.push(Number(meta.customInterests.id));
 
     const accountRows = await fetchPaginatedNeonSearch(
         '/accounts/search',
@@ -2842,6 +2845,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const minorKey = meta.minor?.displayName || 'Minor';
     const specialInterestsKey = meta.specialInterests?.displayName || 'Special Interests';
     const interestsKey = meta.interests?.displayName || 'Interests';
+    const customInterestsKey = meta.customInterests?.displayName || 'Custom Interests';
 
     for (const [accountId, acc] of accountsById.entries()) {
         const allCheckIns = checkInsByAccount.get(accountId) || [];
@@ -2875,6 +2879,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         const interests = rawInterests
             ? String(rawInterests).split(/[|;,]+/).map(s => s.trim()).filter(Boolean)
             : [];
+        const customInterests = String(acc[customInterestsKey] || '').trim();
 
         const latestCheckIn = allCheckIns[0] || null;
         const latestOutreach = outreachList[0] || null;
@@ -2900,6 +2905,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             minor,
             specialInterests,
             interests,
+            customInterests,
             allCheckIns,
             lastCheckInSubject: latestCheckIn?.subject || '',
             lastCheckInType: latestCheckIn?.type || null,
@@ -2934,7 +2940,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             staffNotes: meta.staffNotes ? { id: meta.staffNotes.id, name: meta.staffNotes.name } : null,
             minor: meta.minor ? { id: meta.minor.id, name: meta.minor.name, options: meta.minor.options } : null,
             specialInterests: meta.specialInterests ? { id: meta.specialInterests.id, name: meta.specialInterests.name, options: meta.specialInterests.options } : null,
-            interests: meta.interests ? { id: meta.interests.id, name: meta.interests.name, options: meta.interests.options } : null
+            interests: meta.interests ? { id: meta.interests.id, name: meta.interests.name, options: meta.interests.options } : null,
+            customInterests: meta.customInterests ? { id: meta.customInterests.id, name: meta.customInterests.name } : null
         },
         missingFields: meta.missingFields || [],
         recordsById,
@@ -2969,7 +2976,8 @@ app.get('/api/retention-reports/fields', async (req, res) => {
                 staffNotes: meta.staffNotes,
                 minor: meta.minor,
                 specialInterests: meta.specialInterests,
-                interests: meta.interests
+                interests: meta.interests,
+                customInterests: meta.customInterests
             }
         });
     } catch (err) {
