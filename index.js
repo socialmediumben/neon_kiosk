@@ -2472,6 +2472,7 @@ function summarizeRetentionRecords(recordsById) {
         snoozed: 0,
         nope: 0,
         active: 0,
+        neverCheckedIn: 0,
         returnedHot: 0,
         needsFollowUpHot: 0,
         knownInQueues: 0,
@@ -2479,7 +2480,13 @@ function summarizeRetentionRecords(recordsById) {
     };
 
     for (const rec of recordsById.values()) {
-        if (counts[rec.bucket] !== undefined) {
+        if (rec.bucket === 'active') {
+            if (rec.allCheckIns.length > 0) {
+                counts.active++;
+            } else {
+                counts.neverCheckedIn++;
+            }
+        } else if (counts[rec.bucket] !== undefined) {
             counts[rec.bucket]++;
         }
         if (rec.bucket === 'hot') {
@@ -2493,7 +2500,8 @@ function summarizeRetentionRecords(recordsById) {
     }
 
     return {
-        totalTracked: recordsById.size,
+        totalAccounts: recordsById.size,
+        totalTracked: recordsById.size - counts.neverCheckedIn,
         actionableTotal: counts.hot + counts.lmbnt + counts.lqbnt + counts.atbnty,
         counts
     };
@@ -2821,16 +2829,6 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         const staffNotes = String(acc[staffNotesKey] || '').trim();
         const pinnedNote = String(acc['Pinned Note'] || '').trim();
 
-        // Only track accounts with at least 1 check-in OR explicit retention tagging/outreach
-        if (
-            allCheckIns.length === 0 &&
-            leadStatus === '' &&
-            funnelStage !== 'Nope' &&
-            outreachList.length === 0
-        ) {
-            continue;
-        }
-
         const firstName = String(acc['First Name'] || '').trim();
         const lastName = String(acc['Last Name'] || '').trim();
         const preferredName = String(acc['Preferred Name'] || '').trim();
@@ -2943,7 +2941,7 @@ app.get('/api/retention-reports', async (req, res) => {
     try {
         res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         const forceRefresh = req.query.refresh === 'true';
-        const includeActive = req.query.includeActive === 'true';
+        const includeAll = req.query.includeAll === 'true' || req.query.includeActive === 'true';
         const now = Date.now();
         const cacheFresh =
             !forceRefresh &&
@@ -2969,7 +2967,7 @@ app.get('/api/retention-reports', async (req, res) => {
 
         const participants = [];
         for (const rec of data.recordsById.values()) {
-            if (!includeActive && rec.bucket === 'active') continue;
+            if (!includeAll && rec.bucket === 'active') continue;
             participants.push(toClientParticipant(rec));
         }
 
