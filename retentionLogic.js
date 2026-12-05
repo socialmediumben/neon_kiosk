@@ -292,6 +292,8 @@ function computeRetentionMetrics(input, todayISO = getLocalDateString()) {
     let count366Plus = 0;
     let daysSinceLastCheckIn = null;
     let lastCheckInDate = null;
+    let daysSinceFirstCheckIn = null;
+    let firstCheckInDate = null;
 
     for (const d of normalizedDates) {
         const diff = diffDaysISO(d, todayISO);
@@ -303,6 +305,13 @@ function computeRetentionMetrics(input, todayISO = getLocalDateString()) {
             daysSinceLastCheckIn = clamped;
         } else if (d === lastCheckInDate && (daysSinceLastCheckIn === null || clamped < daysSinceLastCheckIn)) {
             daysSinceLastCheckIn = clamped;
+        }
+
+        if (firstCheckInDate === null || d < firstCheckInDate) {
+            firstCheckInDate = d;
+            daysSinceFirstCheckIn = clamped;
+        } else if (d === firstCheckInDate && (daysSinceFirstCheckIn === null || clamped > daysSinceFirstCheckIn)) {
+            daysSinceFirstCheckIn = clamped;
         }
 
         if (clamped <= 30) count0to30++;
@@ -346,7 +355,9 @@ function computeRetentionMetrics(input, todayISO = getLocalDateString()) {
 
     // Determine natural rolling check-in bucket (useful even for Snoozed/Hot context)
     let rollingBucket = 'active';
-    if (count0to30 === 0 && count31to60 >= 1) {
+    if (daysSinceFirstCheckIn !== null && daysSinceFirstCheckIn <= 30) {
+        rollingBucket = 'new';
+    } else if (count0to30 === 0 && count31to60 >= 1) {
         rollingBucket = 'lmbnt';
     } else if (count0to90 === 0 && count91to180 >= 1) {
         rollingBucket = 'lqbnt';
@@ -354,7 +365,7 @@ function computeRetentionMetrics(input, todayISO = getLocalDateString()) {
         rollingBucket = 'atbnty';
     }
 
-    // Final bucket priority: Nope > Hot > Active Cold Cooldown > Rolling Window > Active
+    // Final bucket priority: Nope > Hot > Active Cold Cooldown > New / Rolling Window > Active
     let bucket = 'active';
     if (funnelStage === 'Nope') {
         bucket = 'nope';
@@ -375,6 +386,8 @@ function computeRetentionMetrics(input, todayISO = getLocalDateString()) {
         rollingBucket,
         daysSinceLastCheckIn,
         lastCheckInDate,
+        daysSinceFirstCheckIn,
+        firstCheckInDate,
         daysSinceLastOutreach,
         lastOutreachDate,
         returnedSinceOutreach,

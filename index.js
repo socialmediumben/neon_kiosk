@@ -2469,6 +2469,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
 function summarizeRetentionRecords(recordsById) {
     const counts = {
         hot: 0,
+        new: 0,
         lmbnt: 0,
         lqbnt: 0,
         atbnty: 0,
@@ -2496,7 +2497,13 @@ function summarizeRetentionRecords(recordsById) {
             if (rec.returnedSinceOutreach) counts.returnedHot++;
             if (rec.needsFollowUp) counts.needsFollowUpHot++;
         }
-        if (rec.bucket === 'hot' || rec.bucket === 'lmbnt' || rec.bucket === 'lqbnt' || rec.bucket === 'atbnty') {
+        if (
+            rec.bucket === 'hot' ||
+            rec.bucket === 'new' ||
+            rec.bucket === 'lmbnt' ||
+            rec.bucket === 'lqbnt' ||
+            rec.bucket === 'atbnty'
+        ) {
             if (rec.verified === 'Known') counts.knownInQueues++;
             else counts.unknownInQueues++;
         }
@@ -2505,7 +2512,7 @@ function summarizeRetentionRecords(recordsById) {
     return {
         totalAccounts: recordsById.size,
         totalTracked: recordsById.size - counts.neverCheckedIn,
-        actionableTotal: counts.hot + counts.lmbnt + counts.lqbnt + counts.atbnty,
+        actionableTotal: counts.hot + counts.new + counts.lmbnt + counts.lqbnt + counts.atbnty,
         counts
     };
 }
@@ -2534,6 +2541,9 @@ function toClientParticipant(rec) {
         specialInterests: rec.specialInterests || [],
         interests: rec.interests,
         totalCheckIns: rec.allCheckIns.length,
+        firstCheckInDate: rec.firstCheckInDate || null,
+        firstCheckInDateFormatted: rec.firstCheckInDate ? formatISOToMMDDYY(rec.firstCheckInDate) : '',
+        daysSinceFirstCheckIn: rec.daysSinceFirstCheckIn ?? null,
         lastCheckInDate: rec.lastCheckInDate,
         lastCheckInDateFormatted: rec.lastCheckInDate ? formatISOToMMDDYY(rec.lastCheckInDate) : '',
         lastCheckInSubject: rec.lastCheckInSubject,
@@ -2564,7 +2574,7 @@ function toClientParticipant(rec) {
 }
 
 function sortRetentionParticipants(participants) {
-    const bucketOrder = { hot: 0, lmbnt: 1, lqbnt: 2, atbnty: 3, snoozed: 4, nope: 5, active: 6 };
+    const bucketOrder = { hot: 0, new: 1, lmbnt: 2, lqbnt: 3, atbnty: 4, snoozed: 5, nope: 6, active: 7 };
     return [...participants].sort((a, b) => {
         const bo = (bucketOrder[a.bucket] ?? 9) - (bucketOrder[b.bucket] ?? 9);
         if (bo !== 0) return bo;
@@ -2579,6 +2589,12 @@ function sortRetentionParticipants(participants) {
             const aDays = a.daysSinceLastOutreach ?? 9999;
             const bDays = b.daysSinceLastOutreach ?? 9999;
             if (aDays !== bDays) return bDays - aDays;
+        }
+
+        if (a.bucket === 'new') {
+            const aFirst = a.daysSinceFirstCheckIn ?? 9999;
+            const bFirst = b.daysSinceFirstCheckIn ?? 9999;
+            if (aFirst !== bFirst) return aFirst - bFirst;
         }
 
         if (a.bucket === 'snoozed') {
@@ -2608,6 +2624,8 @@ function recomputeRecord(rec, todayISO) {
     rec.rollingBucket = metrics.rollingBucket;
     rec.daysSinceLastCheckIn = metrics.daysSinceLastCheckIn;
     rec.lastCheckInDate = metrics.lastCheckInDate;
+    rec.daysSinceFirstCheckIn = metrics.daysSinceFirstCheckIn;
+    rec.firstCheckInDate = metrics.firstCheckInDate;
     rec.daysSinceLastOutreach = metrics.daysSinceLastOutreach;
     rec.returnedSinceOutreach = metrics.returnedSinceOutreach;
     rec.needsFollowUp = metrics.needsFollowUp;
@@ -2989,7 +3007,7 @@ app.get('/api/retention-reports', async (req, res) => {
 
         const participants = [];
         for (const rec of data.recordsById.values()) {
-            if (!includeAll && rec.bucket === 'active') continue;
+            if (!includeAll && (rec.bucket === 'active' || rec.bucket === 'snoozed' || rec.bucket === 'nope')) continue;
             participants.push(toClientParticipant(rec));
         }
 
@@ -3231,10 +3249,12 @@ app.post('/api/retention-reports/update', async (req, res) => {
         if (logOutreach) {
             const sourceMap = {
                 hot: 'Hot Leads',
-                lmbnt: 'LMBNT',
-                lqbnt: 'LQBNT',
-                atbnty: 'ATBNTY',
-                snoozed: 'Snoozed Follow-Up'
+                new: 'New',
+                lmbnt: 'Month',
+                lqbnt: 'Quarter',
+                atbnty: 'Year',
+                snoozed: 'Snoozed Follow-Up',
+                nope: 'Nope'
             };
             const sourceLabel = sourceMap[String(reportSource || '').toLowerCase()] || 'Member Retention';
 
