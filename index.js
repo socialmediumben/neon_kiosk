@@ -2441,6 +2441,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         photoAlbumUrl: indexField('Photo Album URL'),
         staffNotes: indexField('Staff Notes'),
         minor: indexField('Minor'),
+        specialInterests: indexField('Special Interests'),
         interests: indexField('Interests')
     };
 
@@ -2530,6 +2531,7 @@ function toClientParticipant(rec) {
         pinnedNote: rec.pinnedNote || '',
         minor: rec.minor || '',
         isMinor: rec.minor === 'Yes',
+        specialInterests: rec.specialInterests || [],
         interests: rec.interests,
         totalCheckIns: rec.allCheckIns.length,
         lastCheckInDate: rec.lastCheckInDate,
@@ -2706,6 +2708,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     if (meta.photoAlbumUrl?.id) accountOutputFields.push(Number(meta.photoAlbumUrl.id));
     if (meta.staffNotes?.id) accountOutputFields.push(Number(meta.staffNotes.id));
     if (meta.minor?.id) accountOutputFields.push(Number(meta.minor.id));
+    if (meta.specialInterests?.id) accountOutputFields.push(Number(meta.specialInterests.id));
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
 
     const accountRows = await fetchPaginatedNeonSearch(
@@ -2819,6 +2822,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const photoKey = meta.photoAlbumUrl?.displayName || 'Photo Album URL';
     const staffNotesKey = meta.staffNotes?.displayName || 'Staff Notes';
     const minorKey = meta.minor?.displayName || 'Minor';
+    const specialInterestsKey = meta.specialInterests?.displayName || 'Special Interests';
     const interestsKey = meta.interests?.displayName || 'Interests';
 
     for (const [accountId, acc] of accountsById.entries()) {
@@ -2843,6 +2847,11 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         const email = String(acc['Email 1'] || '').trim();
         const phone = String(acc['SMS/MMS Number'] || acc['Phone 1 Full Number (F)'] || '').trim();
         const membershipStatus = String(acc['Account Current Membership Status'] || '').trim();
+
+        const rawSpecialInterests = acc[specialInterestsKey];
+        const specialInterests = rawSpecialInterests
+            ? String(rawSpecialInterests).split(/[|;,]+/).map(s => s.trim()).filter(Boolean)
+            : [];
 
         const rawInterests = acc[interestsKey];
         const interests = rawInterests
@@ -2871,6 +2880,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             staffNotes,
             pinnedNote,
             minor,
+            specialInterests,
             interests,
             allCheckIns,
             lastCheckInSubject: latestCheckIn?.subject || '',
@@ -2904,7 +2914,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             outreachCooldownUntil: meta.outreachCooldownUntil ? { id: meta.outreachCooldownUntil.id, name: meta.outreachCooldownUntil.name } : null,
             photoAlbumUrl: meta.photoAlbumUrl ? { id: meta.photoAlbumUrl.id, name: meta.photoAlbumUrl.name } : null,
             staffNotes: meta.staffNotes ? { id: meta.staffNotes.id, name: meta.staffNotes.name } : null,
-            minor: meta.minor ? { id: meta.minor.id, name: meta.minor.name, options: meta.minor.options } : null
+            minor: meta.minor ? { id: meta.minor.id, name: meta.minor.name, options: meta.minor.options } : null,
+            specialInterests: meta.specialInterests ? { id: meta.specialInterests.id, name: meta.specialInterests.name, options: meta.specialInterests.options } : null
         },
         missingFields: meta.missingFields || [],
         recordsById,
@@ -2938,6 +2949,7 @@ app.get('/api/retention-reports/fields', async (req, res) => {
                 photoAlbumUrl: meta.photoAlbumUrl,
                 staffNotes: meta.staffNotes,
                 minor: meta.minor,
+                specialInterests: meta.specialInterests,
                 interests: meta.interests
             }
         });
@@ -3011,6 +3023,7 @@ app.post('/api/retention-reports/update', async (req, res) => {
             photoAlbumUrl,
             staffNotes,
             minor,
+            specialInterests,
             logOutreach,
             outreachChannel,
             outreachNote,
@@ -3135,6 +3148,64 @@ app.post('/api/retention-reports/update', async (req, res) => {
             const normMinor = minor === '' || minor === null ? '' : normalizeMinorStatus(minor);
             accountCustomFields.push(buildOptionFieldPatch(meta.minor, normMinor, 'Minor'));
             updatedFields.minor = normMinor;
+        }
+
+        // 7. Special Interests (Multi-Select Checkbox custom field)
+        if (updatedFields.funnelStage === 'Special Interests') {
+            const cachedRec = retentionReportsCache.recordsById.get(cleanAccountId);
+            const incomingList = Array.isArray(specialInterests)
+                ? specialInterests.map(s => String(s || '').trim()).filter(Boolean)
+                : null;
+            const existingList = cachedRec?.specialInterests || [];
+            if ((incomingList && incomingList.length === 0) || (!incomingList && existingList.length === 0)) {
+                return res.status(400).json({
+                    success: false,
+                    error: 'At least one Special Interest must be selected when setting Funnel Stage to "Special Interests".'
+                });
+            }
+        }
+
+        if (specialInterests !== undefined) {
+            let siMeta = meta.specialInterests;
+            if (!siMeta) {
+                const refreshed = await getRetentionFieldMeta(true);
+                siMeta = refreshed.specialInterests;
+            }
+            if (!siMeta) {
+                throw new Error('Custom field "Special Interests" was not found in Neon One.');
+            }
+            const cleanNames = Array.isArray(specialInterests)
+                ? [...new Set(specialInterests.map(s => String(s || '').trim()).filter(Boolean))]
+                : [];
+
+            // Resolve option IDs; refresh field meta once if any newly-created option is missing from cache
+            let matchedOptions = [];
+            let missingOptNames = [];
+            for (const name of cleanNames) {
+                const opt = siMeta.optionsByName[name.toLowerCase()];
+                if (opt) matchedOptions.push({ id: String(opt.id), name: opt.name });
+                else missingOptNames.push(name);
+            }
+            if (missingOptNames.length > 0) {
+                const refreshed = await getRetentionFieldMeta(true);
+                siMeta = refreshed.specialInterests;
+                matchedOptions = [];
+                missingOptNames = [];
+                for (const name of cleanNames) {
+                    const opt = siMeta?.optionsByName?.[name.toLowerCase()];
+                    if (opt) matchedOptions.push({ id: String(opt.id), name: opt.name });
+                    else missingOptNames.push(name);
+                }
+            }
+            if (missingOptNames.length > 0) {
+                throw new Error(`Unknown Special Interest option(s): ${missingOptNames.join(', ')}`);
+            }
+
+            accountCustomFields.push({
+                id: String(siMeta.id),
+                optionValues: matchedOptions
+            });
+            updatedFields.specialInterests = matchedOptions.map(o => o.name);
         }
 
         // Patch Neon Account Custom Fields
@@ -3300,6 +3371,9 @@ app.post('/api/retention-reports/update', async (req, res) => {
             if (updatedFields.minor !== undefined) {
                 cachedRec.minor = updatedFields.minor;
             }
+            if (updatedFields.specialInterests !== undefined) {
+                cachedRec.specialInterests = updatedFields.specialInterests;
+            }
             if (createdOutreachRecord) {
                 cachedRec.outreachAttemptsCount = (cachedRec.outreachAttemptsCount || 0) + 1;
                 cachedRec.lastOutreachDate = createdOutreachRecord.date;
@@ -3331,6 +3405,104 @@ app.post('/api/retention-reports/update', async (req, res) => {
         });
     } catch (err) {
         console.error('❌ [Retention API] POST /api/retention-reports/update error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// Add a new option to Neon One's "Special Interests" custom field via PUT /v2/customFields/{id}
+app.post('/api/retention-reports/special-interests/options', async (req, res) => {
+    try {
+        const cleanName = String(req.body?.name || '').trim();
+        if (!cleanName) {
+            return res.status(400).json({ success: false, error: 'Interest name is required.' });
+        }
+        if (cleanName.length > 80) {
+            return res.status(400).json({ success: false, error: 'Interest name must be 80 characters or fewer.' });
+        }
+
+        const apiBase = getNeonApiUrl();
+        let meta = await getRetentionFieldMeta(false);
+        if (!meta.specialInterests) {
+            meta = await getRetentionFieldMeta(true);
+        }
+        if (!meta.specialInterests) {
+            return res.status(404).json({ success: false, error: 'Custom field "Special Interests" was not found in Neon One.' });
+        }
+
+        const fieldId = String(meta.specialInterests.id);
+
+        // Fetch fresh full custom field definition from Neon One so we NEVER overwrite or lose existing options
+        const getRes = await neonFetchWithRetry(`${apiBase}/customFields/${fieldId}`, { method: 'GET' });
+        if (!getRes.ok) {
+            const errText = await getRes.text();
+            throw new Error(`Failed to fetch Special Interests field #${fieldId}: HTTP ${getRes.status} - ${errText}`);
+        }
+
+        const fieldDef = await getRes.json();
+        const existingOptions = Array.isArray(fieldDef.optionValues) ? fieldDef.optionValues : [];
+
+        // If option already exists (case-insensitive), return it idempotently
+        const alreadyExists = existingOptions.find(
+            opt => String(opt.name || '').trim().toLowerCase() === cleanName.toLowerCase()
+        );
+        if (alreadyExists) {
+            const refreshed = await getRetentionFieldMeta(true);
+            if (retentionReportsCache.fieldMeta && refreshed.specialInterests) {
+                retentionReportsCache.fieldMeta.specialInterests = {
+                    id: refreshed.specialInterests.id,
+                    name: refreshed.specialInterests.name,
+                    options: refreshed.specialInterests.options
+                };
+            }
+            return res.json({
+                success: true,
+                alreadyExists: true,
+                option: { id: String(alreadyExists.id), name: String(alreadyExists.name).trim() },
+                options: refreshed.specialInterests?.options || []
+            });
+        }
+
+        // Preserve all existing optionValues with their exact IDs and append the new option
+        const updatedPayload = {
+            ...fieldDef,
+            optionValues: [
+                ...existingOptions,
+                {
+                    name: cleanName,
+                    visibleOnPublicForms: true,
+                    visibleOnConstituentForms: true
+                }
+            ]
+        };
+
+        const putRes = await neonFetchWithRetry(`${apiBase}/customFields/${fieldId}`, {
+            method: 'PUT',
+            body: JSON.stringify(updatedPayload)
+        });
+        if (!putRes.ok) {
+            const errText = await putRes.text();
+            throw new Error(`Neon One rejected new Special Interest option: HTTP ${putRes.status} - ${errText}`);
+        }
+
+        // Force-refresh field metadata so we immediately get the new Neon option ID
+        const refreshed = await getRetentionFieldMeta(true);
+        const createdOpt = refreshed.specialInterests?.optionsByName?.[cleanName.toLowerCase()] || null;
+        if (retentionReportsCache.fieldMeta && refreshed.specialInterests) {
+            retentionReportsCache.fieldMeta.specialInterests = {
+                id: refreshed.specialInterests.id,
+                name: refreshed.specialInterests.name,
+                options: refreshed.specialInterests.options
+            };
+        }
+
+        console.log(`✅ [Retention API] Added new Special Interest option "${cleanName}" (ID ${createdOpt?.id || '?'}) to Neon field #${fieldId}`);
+        res.json({
+            success: true,
+            option: createdOpt || { id: '', name: cleanName },
+            options: refreshed.specialInterests?.options || []
+        });
+    } catch (err) {
+        console.error('❌ [Retention API] POST /api/retention-reports/special-interests/options error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
