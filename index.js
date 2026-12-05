@@ -7,6 +7,20 @@ const nodemailer = require('nodemailer');
 const cron = require('node-cron');
 const fetch = (...args) => import('node-fetch').then(({default: f}) => f(...args));
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const {
+    getLocalDateString,
+    parseFlexibleDateToISO,
+    formatISOToNeonDate,
+    formatISOToMMDDYY,
+    addDaysToISO,
+    classifyCheckInActivity,
+    isRetentionOutreachActivity,
+    normalizeVerified,
+    normalizeFunnelStage,
+    normalizeLeadStatus,
+    getRecommendedCooldownDays,
+    computeRetentionMetrics
+} = require('./retentionLogic');
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -2323,6 +2337,913 @@ const initializeScheduler = () => {
         console.log('[Scheduler] Background email scheduler is disabled (or recipient not configured).');
     }
 };
+
+// ============================================================================
+// Attendance Reports & Member Retention Funnel API
+// ============================================================================
+const RETENTION_FIELD_META_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const RETENTION_REPORTS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
+let retentionFieldMetaCache = { timestamp: 0, meta: null };
+let retentionReportsCache = {
+    timestamp: 0,
+    generatedAt: null,
+    referenceDate: null,
+    fieldMeta: null,
+    missingFields: [],
+    recordsById: new Map(), // accountId -> full internal participant record (with allCheckIns)
+    summary: null
+};
+let retentionBuildInFlight = null;
+
+async function neonFetchWithRetry(url, options = {}, maxAttempts = 4) {
+    const auth = getNeonAuth();
+    const headers = {
+        'Authorization': `Basic ${auth}`,
+        'NEON-API-VERSION': '2.11',
+        'Content-Type': 'application/json',
+        ...(options.headers || {})
+    };
+
+    let attempt = 0;
+    while (attempt < maxAttempts) {
+        attempt++;
+        const response = await fetch(url, { ...options, headers });
+        if (response.status === 429 && attempt < maxAttempts) {
+            const backoff = 1200 * attempt;
+            console.warn(`⚠️ [Retention API] Rate limited (429) on ${url}, retrying in ${backoff}ms (${attempt}/${maxAttempts})`);
+            await sleep(backoff);
+            continue;
+        }
+        return response;
+    }
+    throw new Error(`Exceeded retry attempts for Neon API: ${url}`);
+}
+
+/**
+ * Auto-discovers Neon One Account Custom Field IDs and option IDs by exact name.
+ * Targets: Verified, Funnel Stage, Lead Status, Outreach Cooldown Until, Photo Album URL, Interests.
+ */
+async function getRetentionFieldMeta(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && retentionFieldMetaCache.meta && (now - retentionFieldMetaCache.timestamp < RETENTION_FIELD_META_TTL_MS)) {
+        return retentionFieldMetaCache.meta;
+    }
+
+    const apiBase = getNeonApiUrl();
+    const response = await neonFetchWithRetry(`${apiBase}/customFields?category=Account`, { method: 'GET' });
+    if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`Failed to discover Neon Account Custom Fields: HTTP ${response.status} - ${errText}`);
+    }
+
+    const rawFields = await response.json();
+    const fieldsList = Array.isArray(rawFields) ? rawFields : (rawFields?.customFields || []);
+
+    const indexField = (targetName) => {
+        const needle = targetName.toLowerCase();
+        const found = fieldsList.find(f =>
+            String(f.name || '').trim().toLowerCase() === needle ||
+            String(f.displayName || '').trim().toLowerCase() === needle
+        );
+        if (!found) return null;
+
+        const options = Array.isArray(found.optionValues)
+            ? found.optionValues.map(opt => ({
+                id: String(opt.id),
+                name: String(opt.name || '').trim()
+            }))
+            : [];
+        const optionsByName = {};
+        for (const opt of options) {
+            optionsByName[opt.name.toLowerCase()] = opt;
+        }
+
+        return {
+            id: String(found.id),
+            name: String(found.name || targetName).trim(),
+            displayName: String(found.displayName || found.name || targetName).trim(),
+            displayType: found.displayType || null,
+            dataType: found.dataType || null,
+            options,
+            optionsByName
+        };
+    };
+
+    const meta = {
+        verified: indexField('Verified'),
+        funnelStage: indexField('Funnel Stage'),
+        leadStatus: indexField('Lead Status'),
+        outreachCooldownUntil: indexField('Outreach Cooldown Until'),
+        photoAlbumUrl: indexField('Photo Album URL'),
+        interests: indexField('Interests')
+    };
+
+    const missingFields = [];
+    if (!meta.verified) missingFields.push('Verified');
+    if (!meta.funnelStage) missingFields.push('Funnel Stage');
+    if (!meta.leadStatus) missingFields.push('Lead Status');
+    if (!meta.outreachCooldownUntil) missingFields.push('Outreach Cooldown Until');
+    if (!meta.photoAlbumUrl) missingFields.push('Photo Album URL');
+
+    meta.missingFields = missingFields;
+
+    retentionFieldMetaCache = { timestamp: now, meta };
+    console.log(
+        `[Retention API] Discovered Neon custom fields: Verified=${meta.verified?.id || 'MISSING'}, ` +
+        `Funnel Stage=${meta.funnelStage?.id || 'MISSING'}, Lead Status=${meta.leadStatus?.id || 'MISSING'}, ` +
+        `Outreach Cooldown Until=${meta.outreachCooldownUntil?.id || 'MISSING'}, Photo Album URL=${meta.photoAlbumUrl?.id || 'MISSING'}`
+    );
+
+    return meta;
+}
+
+function summarizeRetentionRecords(recordsById) {
+    const counts = {
+        hot: 0,
+        lmbnt: 0,
+        lqbnt: 0,
+        atbnty: 0,
+        snoozed: 0,
+        nope: 0,
+        active: 0,
+        returnedHot: 0,
+        needsFollowUpHot: 0,
+        knownInQueues: 0,
+        unknownInQueues: 0
+    };
+
+    for (const rec of recordsById.values()) {
+        if (counts[rec.bucket] !== undefined) {
+            counts[rec.bucket]++;
+        }
+        if (rec.bucket === 'hot') {
+            if (rec.returnedSinceOutreach) counts.returnedHot++;
+            if (rec.needsFollowUp) counts.needsFollowUpHot++;
+        }
+        if (rec.bucket === 'hot' || rec.bucket === 'lmbnt' || rec.bucket === 'lqbnt' || rec.bucket === 'atbnty') {
+            if (rec.verified === 'Known') counts.knownInQueues++;
+            else counts.unknownInQueues++;
+        }
+    }
+
+    return {
+        totalTracked: recordsById.size,
+        actionableTotal: counts.hot + counts.lmbnt + counts.lqbnt + counts.atbnty,
+        counts
+    };
+}
+
+function toClientParticipant(rec) {
+    return {
+        accountId: rec.accountId,
+        firstName: rec.firstName,
+        lastName: rec.lastName,
+        preferredName: rec.preferredName,
+        name: rec.name,
+        email: rec.email,
+        phone: rec.phone,
+        membershipStatus: rec.membershipStatus,
+        verified: rec.verified,
+        verifiedRaw: rec.verifiedRaw,
+        funnelStage: rec.funnelStage,
+        leadStatus: rec.leadStatus,
+        outreachCooldownUntil: rec.outreachCooldownUntil,
+        outreachCooldownFormatted: rec.outreachCooldownUntil ? formatISOToMMDDYY(rec.outreachCooldownUntil) : '',
+        photoAlbumUrl: rec.photoAlbumUrl,
+        interests: rec.interests,
+        totalCheckIns: rec.allCheckIns.length,
+        lastCheckInDate: rec.lastCheckInDate,
+        lastCheckInDateFormatted: rec.lastCheckInDate ? formatISOToMMDDYY(rec.lastCheckInDate) : '',
+        lastCheckInSubject: rec.lastCheckInSubject,
+        lastCheckInType: rec.lastCheckInType,
+        recentCheckIns: rec.allCheckIns.slice(0, 5),
+        daysSinceLastCheckIn: rec.daysSinceLastCheckIn,
+        outreachAttemptsCount: rec.outreachAttemptsCount,
+        lastOutreachDate: rec.lastOutreachDate,
+        lastOutreachDateFormatted: rec.lastOutreachDate ? formatISOToMMDDYY(rec.lastOutreachDate) : '',
+        lastOutreachSubject: rec.lastOutreachSubject,
+        lastOutreachNote: rec.lastOutreachNote,
+        lastOutreachChannel: rec.lastOutreachChannel,
+        recentOutreach: rec.recentOutreach.slice(0, 5),
+        daysSinceLastOutreach: rec.daysSinceLastOutreach,
+        returnedSinceOutreach: rec.returnedSinceOutreach,
+        needsFollowUp: rec.needsFollowUp,
+        cooldownActive: rec.cooldownActive,
+        cooldownExpired: rec.cooldownExpired,
+        recommendedCooldownDays: rec.recommendedCooldownDays,
+        rollingBucket: rec.rollingBucket,
+        bucket: rec.bucket
+    };
+}
+
+function sortRetentionParticipants(participants) {
+    const bucketOrder = { hot: 0, lmbnt: 1, lqbnt: 2, atbnty: 3, snoozed: 4, nope: 5, active: 6 };
+    return [...participants].sort((a, b) => {
+        const bo = (bucketOrder[a.bucket] ?? 9) - (bucketOrder[b.bucket] ?? 9);
+        if (bo !== 0) return bo;
+
+        if (a.bucket === 'hot') {
+            if (a.returnedSinceOutreach !== b.returnedSinceOutreach) {
+                return a.returnedSinceOutreach ? -1 : 1;
+            }
+            if (a.needsFollowUp !== b.needsFollowUp) {
+                return a.needsFollowUp ? -1 : 1;
+            }
+            const aDays = a.daysSinceLastOutreach ?? 9999;
+            const bDays = b.daysSinceLastOutreach ?? 9999;
+            if (aDays !== bDays) return bDays - aDays;
+        }
+
+        if (a.bucket === 'snoozed') {
+            const aCd = a.outreachCooldownUntil || '9999-12-31';
+            const bCd = b.outreachCooldownUntil || '9999-12-31';
+            if (aCd !== bCd) return aCd.localeCompare(bCd);
+        }
+
+        const aCheck = a.daysSinceLastCheckIn ?? 99999;
+        const bCheck = b.daysSinceLastCheckIn ?? 99999;
+        if (aCheck !== bCheck) return aCheck - bCheck;
+
+        return a.name.localeCompare(b.name);
+    });
+}
+
+function recomputeRecord(rec, todayISO) {
+    const metrics = computeRetentionMetrics({
+        funnelStage: rec.funnelStage,
+        leadStatus: rec.leadStatus,
+        outreachCooldownUntil: rec.outreachCooldownUntil,
+        checkIns: rec.allCheckIns,
+        lastOutreachDate: rec.lastOutreachDate
+    }, todayISO);
+
+    rec.bucket = metrics.bucket;
+    rec.rollingBucket = metrics.rollingBucket;
+    rec.daysSinceLastCheckIn = metrics.daysSinceLastCheckIn;
+    rec.lastCheckInDate = metrics.lastCheckInDate;
+    rec.daysSinceLastOutreach = metrics.daysSinceLastOutreach;
+    rec.returnedSinceOutreach = metrics.returnedSinceOutreach;
+    rec.needsFollowUp = metrics.needsFollowUp;
+    rec.cooldownActive = metrics.cooldownActive;
+    rec.cooldownExpired = metrics.cooldownExpired;
+    rec.outreachCooldownUntil = metrics.outreachCooldownUntil;
+    rec.recommendedCooldownDays = metrics.recommendedCooldownDays;
+    return rec;
+}
+
+async function fetchPaginatedNeonSearch(endpointPath, searchFields, outputFields, options = {}) {
+    const apiBase = getNeonApiUrl();
+    const pageSize = options.pageSize || 200;
+    const maxPages = options.maxPages || 40;
+    const delayMs = options.delayMs ?? 260;
+
+    let currentPage = 0;
+    let totalPages = 1;
+    const allResults = [];
+
+    while (currentPage < totalPages && currentPage < maxPages) {
+        if (currentPage > 0 && delayMs > 0) {
+            await sleep(delayMs);
+        }
+        const pagination = { currentPage, pageSize };
+        if (options.sortColumn) {
+            pagination.sortColumn = options.sortColumn;
+            pagination.sortDirection = options.sortDirection || 'DESC';
+        }
+
+        const response = await neonFetchWithRetry(`${apiBase}${endpointPath}`, {
+            method: 'POST',
+            body: JSON.stringify({
+                searchFields,
+                outputFields,
+                pagination
+            })
+        });
+
+        if (!response.ok) {
+            const errText = await response.text();
+            throw new Error(`Neon search ${endpointPath} failed: HTTP ${response.status} - ${errText}`);
+        }
+
+        const data = await response.json();
+        const rows = Array.isArray(data.searchResults) ? data.searchResults : [];
+        allResults.push(...rows);
+        totalPages = data.pagination?.totalPages ?? 1;
+        currentPage++;
+    }
+
+    return allResults;
+}
+
+async function buildRetentionReportsCache(forceFieldMeta = false) {
+    if (!process.env.NEON_ORG_ID || !process.env.NEON_API_KEY) {
+        throw new Error('Neon CRM API credentials are not configured on the backend proxy.');
+    }
+
+    const startTime = Date.now();
+    const todayISO = getLocalDateString();
+    const meta = await getRetentionFieldMeta(forceFieldMeta);
+
+    // 1. Fetch Check-In & Club Check-In activities
+    const checkInRows = await fetchPaginatedNeonSearch(
+        '/activities/search',
+        [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'Check-In' }],
+        [
+            'Activity ID',
+            'Activity Subject',
+            'Activity Start Date',
+            'Activity Contact Account ID',
+            'Account Name',
+            'Activity Solicitation Method',
+            'Activity Note'
+        ],
+        { pageSize: 200, maxPages: 40, sortColumn: 'Activity Start Date', sortDirection: 'DESC', delayMs: 240 }
+    );
+
+    // 2. Fetch Retention Outreach activities
+    const outreachRows = await fetchPaginatedNeonSearch(
+        '/activities/search',
+        [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'Retention Outreach:' }],
+        [
+            'Activity ID',
+            'Activity Subject',
+            'Activity Start Date',
+            'Activity Contact Account ID',
+            'Account Name',
+            'Activity Solicitation Method',
+            'Activity System User',
+            'Activity Note'
+        ],
+        { pageSize: 200, maxPages: 15, sortColumn: 'Activity Start Date', sortDirection: 'DESC', delayMs: 240 }
+    );
+
+    // 3. Fetch Individual Accounts with standard fields + discovered custom fields (by numeric ID)
+    const accountOutputFields = [
+        'Account ID',
+        'First Name',
+        'Last Name',
+        'Preferred Name',
+        'Email 1',
+        'Phone 1 Full Number (F)',
+        'SMS/MMS Number',
+        'Account Current Membership Status'
+    ];
+    if (meta.verified?.id) accountOutputFields.push(Number(meta.verified.id));
+    if (meta.funnelStage?.id) accountOutputFields.push(Number(meta.funnelStage.id));
+    if (meta.leadStatus?.id) accountOutputFields.push(Number(meta.leadStatus.id));
+    if (meta.outreachCooldownUntil?.id) accountOutputFields.push(Number(meta.outreachCooldownUntil.id));
+    if (meta.photoAlbumUrl?.id) accountOutputFields.push(Number(meta.photoAlbumUrl.id));
+    if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
+
+    const accountRows = await fetchPaginatedNeonSearch(
+        '/accounts/search',
+        [{ field: 'Account Type', operator: 'EQUAL', value: 'Individual' }],
+        accountOutputFields,
+        { pageSize: 200, maxPages: 25, delayMs: 240 }
+    );
+
+    // Index check-ins by accountId
+    const checkInsByAccount = new Map();
+    const seenCheckInActivityIds = new Set();
+    for (const row of checkInRows) {
+        const actId = String(row['Activity ID'] || '').trim();
+        const accountId = String(row['Activity Contact Account ID'] || '').trim();
+        if (!accountId) continue;
+
+        const dedupeKey = actId ? `${actId}:${accountId}` : `${accountId}:${row['Activity Start Date']}:${row['Activity Subject']}`;
+        if (seenCheckInActivityIds.has(dedupeKey)) continue;
+        seenCheckInActivityIds.add(dedupeKey);
+
+        const classified = classifyCheckInActivity(row);
+        if (!classified.isCheckIn) continue;
+
+        const isoDate = parseFlexibleDateToISO(row['Activity Start Date']);
+        if (!isoDate) continue;
+
+        if (!checkInsByAccount.has(accountId)) {
+            checkInsByAccount.set(accountId, []);
+        }
+        checkInsByAccount.get(accountId).push({
+            activityId: actId,
+            date: isoDate,
+            dateFormatted: formatISOToMMDDYY(isoDate),
+            subject: String(row['Activity Subject'] || classified.label).trim(),
+            type: classified.kind
+        });
+    }
+
+    // Sort each account's check-ins newest first
+    for (const list of checkInsByAccount.values()) {
+        list.sort((a, b) => b.date.localeCompare(a.date));
+    }
+
+    // Index outreach activities by accountId
+    const outreachByAccount = new Map();
+    const seenOutreachIds = new Set();
+    for (const row of outreachRows) {
+        if (!isRetentionOutreachActivity(row)) continue;
+        const actId = String(row['Activity ID'] || '').trim();
+        const accountId = String(row['Activity Contact Account ID'] || '').trim();
+        if (!accountId) continue;
+
+        const dedupeKey = actId ? `${actId}:${accountId}` : `${accountId}:${row['Activity Start Date']}:${row['Activity Subject']}`;
+        if (seenOutreachIds.has(dedupeKey)) continue;
+        seenOutreachIds.add(dedupeKey);
+
+        const isoDate = parseFlexibleDateToISO(row['Activity Start Date']);
+        if (!isoDate) continue;
+
+        if (!outreachByAccount.has(accountId)) {
+            outreachByAccount.set(accountId, []);
+        }
+        outreachByAccount.get(accountId).push({
+            activityId: actId,
+            date: isoDate,
+            dateFormatted: formatISOToMMDDYY(isoDate),
+            subject: String(row['Activity Subject'] || '').trim(),
+            note: String(row['Activity Note'] || '').trim(),
+            channel: String(row['Activity Solicitation Method'] || '').trim(),
+            staffName: String(row['Activity System User'] || '').trim()
+        });
+    }
+
+    for (const list of outreachByAccount.values()) {
+        list.sort((a, b) => b.date.localeCompare(a.date));
+    }
+
+    // Index accounts by accountId
+    const accountsById = new Map();
+    for (const row of accountRows) {
+        const accountId = String(row['Account ID'] || '').trim();
+        if (accountId) {
+            accountsById.set(accountId, row);
+        }
+    }
+
+    const recordsById = new Map();
+    const verifiedKey = meta.verified?.displayName || 'Verified';
+    const funnelKey = meta.funnelStage?.displayName || 'Funnel Stage';
+    const leadKey = meta.leadStatus?.displayName || 'Lead Status';
+    const cooldownKey = meta.outreachCooldownUntil?.displayName || 'Outreach Cooldown Until';
+    const photoKey = meta.photoAlbumUrl?.displayName || 'Photo Album URL';
+    const interestsKey = meta.interests?.displayName || 'Interests';
+
+    for (const [accountId, acc] of accountsById.entries()) {
+        const allCheckIns = checkInsByAccount.get(accountId) || [];
+        const outreachList = outreachByAccount.get(accountId) || [];
+
+        const verifiedRaw = normalizeVerified(acc[verifiedKey]);
+        const verified = verifiedRaw === 'Known' ? 'Known' : 'Unknown';
+        const funnelStage = normalizeFunnelStage(acc[funnelKey]);
+        const leadStatus = normalizeLeadStatus(acc[leadKey]);
+        const outreachCooldownUntil = parseFlexibleDateToISO(acc[cooldownKey]);
+        const photoAlbumUrl = String(acc[photoKey] || '').trim();
+
+        // Only track accounts with at least 1 check-in OR explicit retention tagging/outreach
+        if (
+            allCheckIns.length === 0 &&
+            leadStatus === '' &&
+            funnelStage !== 'Nope' &&
+            outreachList.length === 0
+        ) {
+            continue;
+        }
+
+        const firstName = String(acc['First Name'] || '').trim();
+        const lastName = String(acc['Last Name'] || '').trim();
+        const preferredName = String(acc['Preferred Name'] || '').trim();
+        const displayName = `${preferredName || firstName} ${lastName}`.trim() || `Account #${accountId}`;
+        const email = String(acc['Email 1'] || '').trim();
+        const phone = String(acc['SMS/MMS Number'] || acc['Phone 1 Full Number (F)'] || '').trim();
+        const membershipStatus = String(acc['Account Current Membership Status'] || '').trim();
+
+        const rawInterests = acc[interestsKey];
+        const interests = rawInterests
+            ? String(rawInterests).split(/[|;,]+/).map(s => s.trim()).filter(Boolean)
+            : [];
+
+        const latestCheckIn = allCheckIns[0] || null;
+        const latestOutreach = outreachList[0] || null;
+
+        const record = {
+            accountId,
+            firstName,
+            lastName,
+            preferredName,
+            name: displayName,
+            email,
+            phone,
+            membershipStatus,
+            verified,
+            verifiedRaw,
+            funnelStage,
+            leadStatus,
+            outreachCooldownUntil,
+            photoAlbumUrl,
+            interests,
+            allCheckIns,
+            lastCheckInSubject: latestCheckIn?.subject || '',
+            lastCheckInType: latestCheckIn?.type || null,
+            outreachAttemptsCount: outreachList.length,
+            lastOutreachDate: latestOutreach?.date || null,
+            lastOutreachSubject: latestOutreach?.subject || '',
+            lastOutreachNote: latestOutreach?.note || '',
+            lastOutreachChannel: latestOutreach?.channel || '',
+            recentOutreach: outreachList
+        };
+
+        recomputeRecord(record, todayISO);
+        recordsById.set(accountId, record);
+    }
+
+    const summary = summarizeRetentionRecords(recordsById);
+    const generatedAt = new Date().toISOString();
+
+    retentionReportsCache = {
+        timestamp: Date.now(),
+        generatedAt,
+        referenceDate: todayISO,
+        fieldMeta: {
+            verified: meta.verified ? { id: meta.verified.id, name: meta.verified.name, options: meta.verified.options } : null,
+            funnelStage: meta.funnelStage ? { id: meta.funnelStage.id, name: meta.funnelStage.name, options: meta.funnelStage.options } : null,
+            leadStatus: meta.leadStatus ? { id: meta.leadStatus.id, name: meta.leadStatus.name, options: meta.leadStatus.options } : null,
+            outreachCooldownUntil: meta.outreachCooldownUntil ? { id: meta.outreachCooldownUntil.id, name: meta.outreachCooldownUntil.name } : null,
+            photoAlbumUrl: meta.photoAlbumUrl ? { id: meta.photoAlbumUrl.id, name: meta.photoAlbumUrl.name } : null
+        },
+        missingFields: meta.missingFields || [],
+        recordsById,
+        summary
+    };
+
+    const elapsedMs = Date.now() - startTime;
+    console.log(
+        `✅ [Retention API] Built retention report in ${elapsedMs}ms: ` +
+        `${checkInRows.length} check-ins, ${outreachRows.length} outreach logs, ${accountRows.length} accounts -> ` +
+        `Hot=${summary.counts.hot}, LMBNT=${summary.counts.lmbnt}, LQBNT=${summary.counts.lqbnt}, ` +
+        `ATBNTY=${summary.counts.atbnty}, Snoozed=${summary.counts.snoozed}, Nope=${summary.counts.nope}, Active=${summary.counts.active}`
+    );
+
+    return retentionReportsCache;
+}
+
+app.get('/api/retention-reports/fields', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store');
+        const forceRefresh = req.query.refresh === 'true';
+        const meta = await getRetentionFieldMeta(forceRefresh);
+        res.json({
+            success: true,
+            missingFields: meta.missingFields || [],
+            fields: {
+                verified: meta.verified,
+                funnelStage: meta.funnelStage,
+                leadStatus: meta.leadStatus,
+                outreachCooldownUntil: meta.outreachCooldownUntil,
+                photoAlbumUrl: meta.photoAlbumUrl,
+                interests: meta.interests
+            }
+        });
+    } catch (err) {
+        console.error('❌ [Retention API] Field discovery error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.get('/api/retention-reports', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const includeActive = req.query.includeActive === 'true';
+        const now = Date.now();
+        const cacheFresh =
+            !forceRefresh &&
+            retentionReportsCache.timestamp > 0 &&
+            (now - retentionReportsCache.timestamp < RETENTION_REPORTS_CACHE_TTL_MS);
+
+        let data;
+        let cached = false;
+
+        if (cacheFresh) {
+            data = retentionReportsCache;
+            cached = true;
+        } else {
+            if (!retentionBuildInFlight) {
+                retentionBuildInFlight = buildRetentionReportsCache(forceRefresh)
+                    .finally(() => {
+                        retentionBuildInFlight = null;
+                    });
+            }
+            data = await retentionBuildInFlight;
+            cached = false;
+        }
+
+        const participants = [];
+        for (const rec of data.recordsById.values()) {
+            if (!includeActive && rec.bucket === 'active') continue;
+            participants.push(toClientParticipant(rec));
+        }
+
+        const sorted = sortRetentionParticipants(participants);
+
+        res.json({
+            success: true,
+            cached,
+            generatedAt: data.generatedAt,
+            referenceDate: data.referenceDate,
+            fieldMeta: data.fieldMeta,
+            missingFields: data.missingFields,
+            summary: data.summary,
+            participants: sorted
+        });
+    } catch (err) {
+        console.error('❌ [Retention API] GET /api/retention-reports error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.post('/api/retention-reports/update', async (req, res) => {
+    try {
+        const {
+            accountId,
+            verified,
+            funnelStage,
+            leadStatus,
+            cooldownDays,
+            clearCooldown,
+            photoAlbumUrl,
+            logOutreach,
+            outreachChannel,
+            outreachNote,
+            staffName,
+            staffSystemUserId,
+            reportSource
+        } = req.body || {};
+
+        const cleanAccountId = String(accountId || '').trim();
+        if (!cleanAccountId) {
+            return res.status(400).json({ success: false, error: 'accountId is required.' });
+        }
+
+        const meta = await getRetentionFieldMeta(false);
+        const todayISO = getLocalDateString();
+        const apiBase = getNeonApiUrl();
+        const accountCustomFields = [];
+        const updatedFields = {};
+
+        const buildOptionFieldPatch = (fieldDef, rawValue, fieldLabel) => {
+            if (!fieldDef) {
+                throw new Error(`Custom field "${fieldLabel}" was not found in Neon One.`);
+            }
+            const cleanVal = String(rawValue ?? '').trim();
+            if (!cleanVal) {
+                return { id: String(fieldDef.id), optionValues: [] };
+            }
+            const matchedOpt = fieldDef.optionsByName[cleanVal.toLowerCase()];
+            if (!matchedOpt) {
+                throw new Error(`Invalid option "${cleanVal}" for Neon custom field "${fieldLabel}".`);
+            }
+            return {
+                id: String(fieldDef.id),
+                optionValues: [{ id: String(matchedOpt.id), name: matchedOpt.name }]
+            };
+        };
+
+        // 1. Verified
+        if (verified !== undefined) {
+            const normVerified = verified === '' || verified === null ? '' : normalizeVerified(verified);
+            accountCustomFields.push(buildOptionFieldPatch(meta.verified, normVerified, 'Verified'));
+            updatedFields.verified = normVerified || 'Unknown';
+            updatedFields.verifiedRaw = normVerified;
+        }
+
+        // 2. Funnel Stage
+        if (funnelStage !== undefined) {
+            const normFunnel = funnelStage === '' || funnelStage === null ? '' : normalizeFunnelStage(funnelStage);
+            accountCustomFields.push(buildOptionFieldPatch(meta.funnelStage, normFunnel, 'Funnel Stage'));
+            updatedFields.funnelStage = normFunnel;
+        }
+
+        // 3. Lead Status & Outreach Cooldown Until
+        let computedCooldownISO = undefined;
+        if (leadStatus !== undefined) {
+            const normLead = leadStatus === '' || leadStatus === null ? '' : normalizeLeadStatus(leadStatus);
+            accountCustomFields.push(buildOptionFieldPatch(meta.leadStatus, normLead, 'Lead Status'));
+            updatedFields.leadStatus = normLead;
+
+            if (normLead === 'Cold') {
+                const cachedRec = retentionReportsCache.recordsById.get(cleanAccountId);
+                const parsedDays = Number(cooldownDays);
+                const effectiveDays =
+                    !isNaN(parsedDays) && parsedDays > 0
+                        ? Math.round(parsedDays)
+                        : getRecommendedCooldownDays(reportSource || cachedRec?.bucket || cachedRec?.rollingBucket || 'lmbnt');
+                computedCooldownISO = addDaysToISO(todayISO, effectiveDays);
+            } else if (normLead === 'Hot' || normLead === '') {
+                if (clearCooldown !== false) {
+                    computedCooldownISO = '';
+                }
+            }
+        }
+
+        if (clearCooldown === true && computedCooldownISO === undefined) {
+            computedCooldownISO = '';
+        } else if (cooldownDays !== undefined && Number(cooldownDays) > 0 && computedCooldownISO === undefined) {
+            computedCooldownISO = addDaysToISO(todayISO, Math.round(Number(cooldownDays)));
+        }
+
+        if (computedCooldownISO !== undefined) {
+            if (!meta.outreachCooldownUntil) {
+                throw new Error('Custom field "Outreach Cooldown Until" was not found in Neon One.');
+            }
+            const neonDateValue = computedCooldownISO ? formatISOToNeonDate(computedCooldownISO) : '';
+            accountCustomFields.push({
+                id: String(meta.outreachCooldownUntil.id),
+                value: neonDateValue
+            });
+            updatedFields.outreachCooldownUntil = computedCooldownISO || null;
+        }
+
+        // 4. Photo Album URL
+        if (photoAlbumUrl !== undefined) {
+            if (!meta.photoAlbumUrl) {
+                throw new Error('Custom field "Photo Album URL" was not found in Neon One.');
+            }
+            const cleanUrl = String(photoAlbumUrl || '').trim();
+            accountCustomFields.push({
+                id: String(meta.photoAlbumUrl.id),
+                value: cleanUrl
+            });
+            updatedFields.photoAlbumUrl = cleanUrl;
+        }
+
+        // Patch Neon Account Custom Fields
+        if (accountCustomFields.length > 0) {
+            const patchRes = await neonFetchWithRetry(`${apiBase}/accounts/${cleanAccountId}`, {
+                method: 'PATCH',
+                body: JSON.stringify({
+                    individualAccount: {
+                        accountCustomFields
+                    }
+                })
+            });
+
+            if (!patchRes.ok) {
+                const errText = await patchRes.text();
+                throw new Error(`Failed to update Neon account #${cleanAccountId}: HTTP ${patchRes.status} - ${errText}`);
+            }
+        }
+
+        // Optionally log Retention Outreach Activity in Neon One
+        let activityId = null;
+        let createdOutreachRecord = null;
+        if (logOutreach) {
+            const sourceMap = {
+                hot: 'Hot Leads',
+                lmbnt: 'LMBNT',
+                lqbnt: 'LQBNT',
+                atbnty: 'ATBNTY',
+                snoozed: 'Snoozed Follow-Up'
+            };
+            const sourceLabel = sourceMap[String(reportSource || '').toLowerCase()] || 'Member Retention';
+
+            let outcomeTag = 'Attempt Logged';
+            if (updatedFields.funnelStage === 'Nope') outcomeTag = 'Marked Nope';
+            else if (updatedFields.leadStatus === 'Hot') outcomeTag = 'Marked Hot';
+            else if (updatedFields.leadStatus === 'Cold') outcomeTag = 'Marked Cold';
+
+            const channelLower = String(outreachChannel || 'text').trim().toLowerCase();
+            const methodIdMap = {
+                text: '12',
+                sms: '12',
+                call: '3',
+                phone: '3',
+                email: '4',
+                in_person: '9',
+                other: '11'
+            };
+            const channelLabelMap = {
+                text: 'Text (Google Voice)',
+                sms: 'Text (Google Voice)',
+                call: 'Phone Call (Google Voice)',
+                phone: 'Phone Call (Google Voice)',
+                email: 'Email',
+                in_person: 'In Person',
+                other: 'Other'
+            };
+
+            const subject = `Retention Outreach: ${sourceLabel} (${outcomeTag})`;
+            const noteParts = [
+                `Queue: ${sourceLabel}`,
+                `Channel: ${channelLabelMap[channelLower] || outreachChannel || 'Text'}`,
+                `Outcome: ${outcomeTag}`
+            ];
+            if (updatedFields.outreachCooldownUntil) {
+                noteParts.push(`Cooldown Until: ${formatISOToMMDDYY(updatedFields.outreachCooldownUntil)}`);
+            }
+            if (staffName) {
+                noteParts.push(`Staff: ${String(staffName).trim()}`);
+            }
+            if (outreachNote && String(outreachNote).trim()) {
+                noteParts.push(`Notes: ${String(outreachNote).trim()}`);
+            }
+            const fullNote = noteParts.join(' | ');
+
+            const activityPayload = {
+                subject,
+                status: { id: '4' }, // Completed
+                priority: 'Normal',
+                solicitationMethod: { id: methodIdMap[channelLower] || '12' },
+                activityDates: {
+                    startDate: todayISO,
+                    timeZone: { id: '82' }
+                },
+                clientAccount: [{ accountId: cleanAccountId }],
+                note: fullNote
+            };
+
+            if (staffSystemUserId) {
+                activityPayload.systemUserId = [String(staffSystemUserId)];
+            }
+
+            const actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                method: 'POST',
+                body: JSON.stringify(activityPayload)
+            });
+
+            if (!actRes.ok) {
+                const errText = await actRes.text();
+                console.warn(`⚠️ [Retention API] Account patched, but outreach activity log failed: HTTP ${actRes.status} - ${errText}`);
+            } else {
+                const actData = await actRes.json().catch(() => ({}));
+                activityId = String(actData.id || '');
+                createdOutreachRecord = {
+                    activityId,
+                    date: todayISO,
+                    dateFormatted: formatISOToMMDDYY(todayISO),
+                    subject,
+                    note: fullNote,
+                    channel: channelLabelMap[channelLower] || 'Text',
+                    staffName: String(staffName || '').trim()
+                };
+            }
+        }
+
+        // Immediately update in-memory cache so UI stays in sync without a full reload
+        let updatedParticipant = null;
+        let updatedSummary = retentionReportsCache.summary;
+        const cachedRec = retentionReportsCache.recordsById.get(cleanAccountId);
+        if (cachedRec) {
+            if (updatedFields.verified !== undefined) {
+                cachedRec.verified = updatedFields.verified;
+                cachedRec.verifiedRaw = updatedFields.verifiedRaw;
+            }
+            if (updatedFields.funnelStage !== undefined) {
+                cachedRec.funnelStage = updatedFields.funnelStage;
+            }
+            if (updatedFields.leadStatus !== undefined) {
+                cachedRec.leadStatus = updatedFields.leadStatus;
+            }
+            if (updatedFields.outreachCooldownUntil !== undefined) {
+                cachedRec.outreachCooldownUntil = updatedFields.outreachCooldownUntil;
+            }
+            if (updatedFields.photoAlbumUrl !== undefined) {
+                cachedRec.photoAlbumUrl = updatedFields.photoAlbumUrl;
+            }
+            if (createdOutreachRecord) {
+                cachedRec.outreachAttemptsCount = (cachedRec.outreachAttemptsCount || 0) + 1;
+                cachedRec.lastOutreachDate = createdOutreachRecord.date;
+                cachedRec.lastOutreachSubject = createdOutreachRecord.subject;
+                cachedRec.lastOutreachNote = createdOutreachRecord.note;
+                cachedRec.lastOutreachChannel = createdOutreachRecord.channel;
+                cachedRec.recentOutreach = [createdOutreachRecord, ...(cachedRec.recentOutreach || [])];
+            }
+
+            recomputeRecord(cachedRec, todayISO);
+            updatedSummary = summarizeRetentionRecords(retentionReportsCache.recordsById);
+            retentionReportsCache.summary = updatedSummary;
+            updatedParticipant = toClientParticipant(cachedRec);
+        }
+
+        console.log(
+            `✅ [Retention API] Updated account #${cleanAccountId} (${Object.keys(updatedFields).join(', ') || 'outreach-only'})` +
+            `${activityId ? ` + Activity #${activityId}` : ''}`
+        );
+
+        res.json({
+            success: true,
+            accountId: cleanAccountId,
+            updatedFields,
+            outreachCooldownUntil: updatedFields.outreachCooldownUntil ?? null,
+            activityId,
+            participant: updatedParticipant,
+            summary: updatedSummary
+        });
+    } catch (err) {
+        console.error('❌ [Retention API] POST /api/retention-reports/update error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
 
 // ============================================================================
 // Full API Proxy for direct account lookups, check-in activities, and custom fields
