@@ -183,6 +183,36 @@ function isRetentionOutreachActivity(activity) {
 }
 
 /**
+ * Determines whether a Neon activity is an automated/custom app-generated activity
+ * (Store purchases, Volunteer hours logger, Tool certification logs, etc.)
+ * that should be excluded from "Recent Staff Activities".
+ */
+function isAppGeneratedActivity(activity) {
+    const subjectRaw = String(activity['Activity Subject'] || activity.subject || '').trim().toLowerCase();
+    if (!subjectRaw) return false;
+    return (
+        subjectRaw.includes('store self-checkout') ||
+        subjectRaw.startsWith('volunteer service:') ||
+        subjectRaw.startsWith('tool certification approved:') ||
+        subjectRaw.startsWith('certification request:') ||
+        subjectRaw.startsWith('buddy bubble')
+    );
+}
+
+/**
+ * Determines whether a Neon activity is a general human/staff activity
+ * (excluding Check-Ins, Retention Outreach logs, and custom app-generated activities).
+ */
+function isGeneralStaffActivity(activity) {
+    const subjectRaw = String(activity['Activity Subject'] || activity.subject || '').trim();
+    if (!subjectRaw) return false;
+    if (classifyCheckInActivity(activity).isCheckIn) return false;
+    if (isRetentionOutreachActivity(activity)) return false;
+    if (isAppGeneratedActivity(activity)) return false;
+    return true;
+}
+
+/**
  * Normalizes custom field values for Verified, Funnel Stage, and Lead Status.
  */
 function normalizeVerified(raw) {
@@ -366,6 +396,8 @@ module.exports = {
     diffDaysISO,
     classifyCheckInActivity,
     isRetentionOutreachActivity,
+    isAppGeneratedActivity,
+    isGeneralStaffActivity,
     normalizeVerified,
     normalizeFunnelStage,
     normalizeLeadStatus,

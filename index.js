@@ -15,6 +15,8 @@ const {
     addDaysToISO,
     classifyCheckInActivity,
     isRetentionOutreachActivity,
+    isAppGeneratedActivity,
+    isGeneralStaffActivity,
     normalizeVerified,
     normalizeFunnelStage,
     normalizeLeadStatus,
@@ -2436,6 +2438,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         leadStatus: indexField('Lead Status'),
         outreachCooldownUntil: indexField('Outreach Cooldown Until'),
         photoAlbumUrl: indexField('Photo Album URL'),
+        staffNotes: indexField('Staff Notes'),
         interests: indexField('Interests')
     };
 
@@ -2445,6 +2448,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
     if (!meta.leadStatus) missingFields.push('Lead Status');
     if (!meta.outreachCooldownUntil) missingFields.push('Outreach Cooldown Until');
     if (!meta.photoAlbumUrl) missingFields.push('Photo Album URL');
+    if (!meta.staffNotes) missingFields.push('Staff Notes');
 
     meta.missingFields = missingFields;
 
@@ -2452,7 +2456,8 @@ async function getRetentionFieldMeta(forceRefresh = false) {
     console.log(
         `[Retention API] Discovered Neon custom fields: Verified=${meta.verified?.id || 'MISSING'}, ` +
         `Funnel Stage=${meta.funnelStage?.id || 'MISSING'}, Lead Status=${meta.leadStatus?.id || 'MISSING'}, ` +
-        `Outreach Cooldown Until=${meta.outreachCooldownUntil?.id || 'MISSING'}, Photo Album URL=${meta.photoAlbumUrl?.id || 'MISSING'}`
+        `Outreach Cooldown Until=${meta.outreachCooldownUntil?.id || 'MISSING'}, ` +
+        `Photo Album URL=${meta.photoAlbumUrl?.id || 'MISSING'}, Staff Notes=${meta.staffNotes?.id || 'MISSING'}`
     );
 
     return meta;
@@ -2511,6 +2516,8 @@ function toClientParticipant(rec) {
         outreachCooldownUntil: rec.outreachCooldownUntil,
         outreachCooldownFormatted: rec.outreachCooldownUntil ? formatISOToMMDDYY(rec.outreachCooldownUntil) : '',
         photoAlbumUrl: rec.photoAlbumUrl,
+        staffNotes: rec.staffNotes || '',
+        pinnedNote: rec.pinnedNote || '',
         interests: rec.interests,
         totalCheckIns: rec.allCheckIns.length,
         lastCheckInDate: rec.lastCheckInDate,
@@ -2519,6 +2526,11 @@ function toClientParticipant(rec) {
         lastCheckInType: rec.lastCheckInType,
         recentCheckIns: rec.allCheckIns.slice(0, 5),
         daysSinceLastCheckIn: rec.daysSinceLastCheckIn,
+        totalActivitiesCount: (rec.recentActivities || []).length,
+        lastActivityDate: rec.lastActivityDate || null,
+        lastActivityDateFormatted: rec.lastActivityDate ? formatISOToMMDDYY(rec.lastActivityDate) : '',
+        lastActivitySubject: rec.lastActivitySubject || '',
+        recentActivities: (rec.recentActivities || []).slice(0, 5),
         outreachAttemptsCount: rec.outreachAttemptsCount,
         lastOutreachDate: rec.lastOutreachDate,
         lastOutreachDateFormatted: rec.lastOutreachDate ? formatISOToMMDDYY(rec.lastOutreachDate) : '',
@@ -2645,40 +2657,25 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const todayISO = getLocalDateString();
     const meta = await getRetentionFieldMeta(forceFieldMeta);
 
-    // 1. Fetch Check-In & Club Check-In activities
-    const checkInRows = await fetchPaginatedNeonSearch(
+    // 1. Single-pass fetch of ALL Neon activities (Check-Ins, Retention Outreach, and General Staff Activities)
+    const allActivityRows = await fetchPaginatedNeonSearch(
         '/activities/search',
-        [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'Check-In' }],
+        [{ field: 'Activity Start Date', operator: 'GREATER_THAN', value: '1970-01-01' }],
         [
             'Activity ID',
             'Activity Subject',
             'Activity Start Date',
-            'Activity Contact Account ID',
-            'Account Name',
-            'Activity Solicitation Method',
-            'Activity Note'
-        ],
-        { pageSize: 200, maxPages: 40, sortColumn: 'Activity Start Date', sortDirection: 'DESC', delayMs: 240 }
-    );
-
-    // 2. Fetch Retention Outreach activities
-    const outreachRows = await fetchPaginatedNeonSearch(
-        '/activities/search',
-        [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'Retention Outreach:' }],
-        [
-            'Activity ID',
-            'Activity Subject',
-            'Activity Start Date',
+            'Activity Status',
             'Activity Contact Account ID',
             'Account Name',
             'Activity Solicitation Method',
             'Activity System User',
             'Activity Note'
         ],
-        { pageSize: 200, maxPages: 15, sortColumn: 'Activity Start Date', sortDirection: 'DESC', delayMs: 240 }
+        { pageSize: 200, maxPages: 45, sortColumn: 'Activity Start Date', sortDirection: 'DESC', delayMs: 240 }
     );
 
-    // 3. Fetch Individual Accounts with standard fields + discovered custom fields (by numeric ID)
+    // 2. Fetch Individual Accounts with standard fields + Pinned Note + discovered custom fields (by numeric ID)
     const accountOutputFields = [
         'Account ID',
         'First Name',
@@ -2687,13 +2684,15 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         'Email 1',
         'Phone 1 Full Number (F)',
         'SMS/MMS Number',
-        'Account Current Membership Status'
+        'Account Current Membership Status',
+        'Pinned Note'
     ];
     if (meta.verified?.id) accountOutputFields.push(Number(meta.verified.id));
     if (meta.funnelStage?.id) accountOutputFields.push(Number(meta.funnelStage.id));
     if (meta.leadStatus?.id) accountOutputFields.push(Number(meta.leadStatus.id));
     if (meta.outreachCooldownUntil?.id) accountOutputFields.push(Number(meta.outreachCooldownUntil.id));
     if (meta.photoAlbumUrl?.id) accountOutputFields.push(Number(meta.photoAlbumUrl.id));
+    if (meta.staffNotes?.id) accountOutputFields.push(Number(meta.staffNotes.id));
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
 
     const accountRows = await fetchPaginatedNeonSearch(
@@ -2703,72 +2702,90 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         { pageSize: 200, maxPages: 25, delayMs: 240 }
     );
 
-    // Index check-ins by accountId
+    // Classify every activity into Check-Ins, Retention Outreach, or General Staff Activities (excluding custom app logs)
     const checkInsByAccount = new Map();
-    const seenCheckInActivityIds = new Set();
-    for (const row of checkInRows) {
+    const outreachByAccount = new Map();
+    const generalActivitiesByAccount = new Map();
+    const seenActivityKeys = new Set();
+
+    let totalCheckInsMatched = 0;
+    let totalOutreachMatched = 0;
+    let totalGeneralMatched = 0;
+
+    for (const row of allActivityRows) {
         const actId = String(row['Activity ID'] || '').trim();
         const accountId = String(row['Activity Contact Account ID'] || '').trim();
         if (!accountId) continue;
 
         const dedupeKey = actId ? `${actId}:${accountId}` : `${accountId}:${row['Activity Start Date']}:${row['Activity Subject']}`;
-        if (seenCheckInActivityIds.has(dedupeKey)) continue;
-        seenCheckInActivityIds.add(dedupeKey);
-
-        const classified = classifyCheckInActivity(row);
-        if (!classified.isCheckIn) continue;
+        if (seenActivityKeys.has(dedupeKey)) continue;
+        seenActivityKeys.add(dedupeKey);
 
         const isoDate = parseFlexibleDateToISO(row['Activity Start Date']);
         if (!isoDate) continue;
 
-        if (!checkInsByAccount.has(accountId)) {
-            checkInsByAccount.set(accountId, []);
+        // A. Space & Club Check-Ins
+        const classified = classifyCheckInActivity(row);
+        if (classified.isCheckIn) {
+            totalCheckInsMatched++;
+            if (!checkInsByAccount.has(accountId)) {
+                checkInsByAccount.set(accountId, []);
+            }
+            checkInsByAccount.get(accountId).push({
+                activityId: actId,
+                date: isoDate,
+                dateFormatted: formatISOToMMDDYY(isoDate),
+                subject: String(row['Activity Subject'] || classified.label).trim(),
+                type: classified.kind
+            });
+            continue;
         }
-        checkInsByAccount.get(accountId).push({
-            activityId: actId,
-            date: isoDate,
-            dateFormatted: formatISOToMMDDYY(isoDate),
-            subject: String(row['Activity Subject'] || classified.label).trim(),
-            type: classified.kind
-        });
+
+        // B. Retention Outreach logs
+        if (isRetentionOutreachActivity(row)) {
+            totalOutreachMatched++;
+            if (!outreachByAccount.has(accountId)) {
+                outreachByAccount.set(accountId, []);
+            }
+            outreachByAccount.get(accountId).push({
+                activityId: actId,
+                date: isoDate,
+                dateFormatted: formatISOToMMDDYY(isoDate),
+                subject: String(row['Activity Subject'] || '').trim(),
+                note: String(row['Activity Note'] || '').trim(),
+                channel: String(row['Activity Solicitation Method'] || '').trim(),
+                staffName: String(row['Activity System User'] || '').trim()
+            });
+            continue;
+        }
+
+        // C. General Staff / Human Activities (excludes Store Self-Checkout, Volunteer Service, Tool Certs, etc.)
+        if (isGeneralStaffActivity(row)) {
+            totalGeneralMatched++;
+            if (!generalActivitiesByAccount.has(accountId)) {
+                generalActivitiesByAccount.set(accountId, []);
+            }
+            generalActivitiesByAccount.get(accountId).push({
+                activityId: actId,
+                date: isoDate,
+                dateFormatted: formatISOToMMDDYY(isoDate),
+                subject: String(row['Activity Subject'] || '').trim(),
+                note: String(row['Activity Note'] || '').trim(),
+                method: String(row['Activity Solicitation Method'] || '').trim(),
+                status: String(row['Activity Status'] || '').trim(),
+                staffName: String(row['Activity System User'] || '').trim()
+            });
+        }
     }
 
-    // Sort each account's check-ins newest first
+    // Sort all per-account timelines newest first
     for (const list of checkInsByAccount.values()) {
         list.sort((a, b) => b.date.localeCompare(a.date));
     }
-
-    // Index outreach activities by accountId
-    const outreachByAccount = new Map();
-    const seenOutreachIds = new Set();
-    for (const row of outreachRows) {
-        if (!isRetentionOutreachActivity(row)) continue;
-        const actId = String(row['Activity ID'] || '').trim();
-        const accountId = String(row['Activity Contact Account ID'] || '').trim();
-        if (!accountId) continue;
-
-        const dedupeKey = actId ? `${actId}:${accountId}` : `${accountId}:${row['Activity Start Date']}:${row['Activity Subject']}`;
-        if (seenOutreachIds.has(dedupeKey)) continue;
-        seenOutreachIds.add(dedupeKey);
-
-        const isoDate = parseFlexibleDateToISO(row['Activity Start Date']);
-        if (!isoDate) continue;
-
-        if (!outreachByAccount.has(accountId)) {
-            outreachByAccount.set(accountId, []);
-        }
-        outreachByAccount.get(accountId).push({
-            activityId: actId,
-            date: isoDate,
-            dateFormatted: formatISOToMMDDYY(isoDate),
-            subject: String(row['Activity Subject'] || '').trim(),
-            note: String(row['Activity Note'] || '').trim(),
-            channel: String(row['Activity Solicitation Method'] || '').trim(),
-            staffName: String(row['Activity System User'] || '').trim()
-        });
-    }
-
     for (const list of outreachByAccount.values()) {
+        list.sort((a, b) => b.date.localeCompare(a.date));
+    }
+    for (const list of generalActivitiesByAccount.values()) {
         list.sort((a, b) => b.date.localeCompare(a.date));
     }
 
@@ -2787,11 +2804,13 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const leadKey = meta.leadStatus?.displayName || 'Lead Status';
     const cooldownKey = meta.outreachCooldownUntil?.displayName || 'Outreach Cooldown Until';
     const photoKey = meta.photoAlbumUrl?.displayName || 'Photo Album URL';
+    const staffNotesKey = meta.staffNotes?.displayName || 'Staff Notes';
     const interestsKey = meta.interests?.displayName || 'Interests';
 
     for (const [accountId, acc] of accountsById.entries()) {
         const allCheckIns = checkInsByAccount.get(accountId) || [];
         const outreachList = outreachByAccount.get(accountId) || [];
+        const generalActivities = generalActivitiesByAccount.get(accountId) || [];
 
         const verifiedRaw = normalizeVerified(acc[verifiedKey]);
         const verified = verifiedRaw === 'Known' ? 'Known' : 'Unknown';
@@ -2799,6 +2818,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         const leadStatus = normalizeLeadStatus(acc[leadKey]);
         const outreachCooldownUntil = parseFlexibleDateToISO(acc[cooldownKey]);
         const photoAlbumUrl = String(acc[photoKey] || '').trim();
+        const staffNotes = String(acc[staffNotesKey] || '').trim();
+        const pinnedNote = String(acc['Pinned Note'] || '').trim();
 
         // Only track accounts with at least 1 check-in OR explicit retention tagging/outreach
         if (
@@ -2825,6 +2846,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
 
         const latestCheckIn = allCheckIns[0] || null;
         const latestOutreach = outreachList[0] || null;
+        const latestGeneralActivity = generalActivities[0] || null;
 
         const record = {
             accountId,
@@ -2841,10 +2863,15 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             leadStatus,
             outreachCooldownUntil,
             photoAlbumUrl,
+            staffNotes,
+            pinnedNote,
             interests,
             allCheckIns,
             lastCheckInSubject: latestCheckIn?.subject || '',
             lastCheckInType: latestCheckIn?.type || null,
+            lastActivityDate: latestGeneralActivity?.date || null,
+            lastActivitySubject: latestGeneralActivity?.subject || '',
+            recentActivities: generalActivities,
             outreachAttemptsCount: outreachList.length,
             lastOutreachDate: latestOutreach?.date || null,
             lastOutreachSubject: latestOutreach?.subject || '',
@@ -2869,7 +2896,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             funnelStage: meta.funnelStage ? { id: meta.funnelStage.id, name: meta.funnelStage.name, options: meta.funnelStage.options } : null,
             leadStatus: meta.leadStatus ? { id: meta.leadStatus.id, name: meta.leadStatus.name, options: meta.leadStatus.options } : null,
             outreachCooldownUntil: meta.outreachCooldownUntil ? { id: meta.outreachCooldownUntil.id, name: meta.outreachCooldownUntil.name } : null,
-            photoAlbumUrl: meta.photoAlbumUrl ? { id: meta.photoAlbumUrl.id, name: meta.photoAlbumUrl.name } : null
+            photoAlbumUrl: meta.photoAlbumUrl ? { id: meta.photoAlbumUrl.id, name: meta.photoAlbumUrl.name } : null,
+            staffNotes: meta.staffNotes ? { id: meta.staffNotes.id, name: meta.staffNotes.name } : null
         },
         missingFields: meta.missingFields || [],
         recordsById,
@@ -2879,7 +2907,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const elapsedMs = Date.now() - startTime;
     console.log(
         `✅ [Retention API] Built retention report in ${elapsedMs}ms: ` +
-        `${checkInRows.length} check-ins, ${outreachRows.length} outreach logs, ${accountRows.length} accounts -> ` +
+        `${totalCheckInsMatched} check-ins, ${totalOutreachMatched} outreach logs, ${totalGeneralMatched} staff activities, ${accountRows.length} accounts -> ` +
         `Hot=${summary.counts.hot}, LMBNT=${summary.counts.lmbnt}, LQBNT=${summary.counts.lqbnt}, ` +
         `ATBNTY=${summary.counts.atbnty}, Snoozed=${summary.counts.snoozed}, Nope=${summary.counts.nope}, Active=${summary.counts.active}`
     );
@@ -2901,6 +2929,7 @@ app.get('/api/retention-reports/fields', async (req, res) => {
                 leadStatus: meta.leadStatus,
                 outreachCooldownUntil: meta.outreachCooldownUntil,
                 photoAlbumUrl: meta.photoAlbumUrl,
+                staffNotes: meta.staffNotes,
                 interests: meta.interests
             }
         });
@@ -2972,9 +3001,11 @@ app.post('/api/retention-reports/update', async (req, res) => {
             cooldownDays,
             clearCooldown,
             photoAlbumUrl,
+            staffNotes,
             logOutreach,
             outreachChannel,
             outreachNote,
+            outcomeLabel,
             staffName,
             staffSystemUserId,
             reportSource
@@ -3077,6 +3108,19 @@ app.post('/api/retention-reports/update', async (req, res) => {
             updatedFields.photoAlbumUrl = cleanUrl;
         }
 
+        // 5. Staff Notes (Multi-Line Text custom field)
+        if (staffNotes !== undefined) {
+            if (!meta.staffNotes) {
+                throw new Error('Custom field "Staff Notes" was not found in Neon One.');
+            }
+            const cleanNotes = String(staffNotes || '').trim();
+            accountCustomFields.push({
+                id: String(meta.staffNotes.id),
+                value: cleanNotes
+            });
+            updatedFields.staffNotes = cleanNotes;
+        }
+
         // Patch Neon Account Custom Fields
         if (accountCustomFields.length > 0) {
             const patchRes = await neonFetchWithRetry(`${apiBase}/accounts/${cleanAccountId}`, {
@@ -3107,10 +3151,12 @@ app.post('/api/retention-reports/update', async (req, res) => {
             };
             const sourceLabel = sourceMap[String(reportSource || '').toLowerCase()] || 'Member Retention';
 
-            let outcomeTag = 'Attempt Logged';
-            if (updatedFields.funnelStage === 'Nope') outcomeTag = 'Marked Nope';
-            else if (updatedFields.leadStatus === 'Hot') outcomeTag = 'Marked Hot';
-            else if (updatedFields.leadStatus === 'Cold') outcomeTag = 'Marked Cold';
+            let outcomeTag = outcomeLabel ? String(outcomeLabel).trim() : 'Attempt Logged';
+            if (!outcomeLabel) {
+                if (updatedFields.funnelStage === 'Nope') outcomeTag = 'Marked Nope';
+                else if (updatedFields.leadStatus === 'Hot') outcomeTag = 'Marked Hot';
+                else if (updatedFields.leadStatus === 'Cold') outcomeTag = 'Marked Cold';
+            }
 
             const channelLower = String(outreachChannel || 'text').trim().toLowerCase();
             const methodIdMap = {
@@ -3166,10 +3212,32 @@ app.post('/api/retention-reports/update', async (req, res) => {
                 activityPayload.systemUserId = [String(staffSystemUserId)];
             }
 
-            const actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+            let actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
                 method: 'POST',
                 body: JSON.stringify(activityPayload)
             });
+
+            // Fallback: if Neon rejects solicitationMethod or systemUserId on POST /v2/activities, retry with core fields
+            if (!actRes.ok && actRes.status === 400) {
+                const fallbackPayload = {
+                    subject,
+                    status: { id: '4' },
+                    priority: 'Normal',
+                    activityDates: {
+                        startDate: todayISO,
+                        timeZone: { id: '82' }
+                    },
+                    clientAccount: [{ accountId: cleanAccountId }],
+                    note: fullNote
+                };
+                if (staffSystemUserId) {
+                    fallbackPayload.systemUserId = [String(staffSystemUserId)];
+                }
+                actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                    method: 'POST',
+                    body: JSON.stringify(fallbackPayload)
+                });
+            }
 
             if (!actRes.ok) {
                 const errText = await actRes.text();
@@ -3210,6 +3278,9 @@ app.post('/api/retention-reports/update', async (req, res) => {
             if (updatedFields.photoAlbumUrl !== undefined) {
                 cachedRec.photoAlbumUrl = updatedFields.photoAlbumUrl;
             }
+            if (updatedFields.staffNotes !== undefined) {
+                cachedRec.staffNotes = updatedFields.staffNotes;
+            }
             if (createdOutreachRecord) {
                 cachedRec.outreachAttemptsCount = (cachedRec.outreachAttemptsCount || 0) + 1;
                 cachedRec.lastOutreachDate = createdOutreachRecord.date;
@@ -3241,6 +3312,102 @@ app.post('/api/retention-reports/update', async (req, res) => {
         });
     } catch (err) {
         console.error('❌ [Retention API] POST /api/retention-reports/update error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// Per-Staff Retention Message Templates API
+// ============================================================================
+const RETENTION_TEMPLATES_FILE = path.join(__dirname, 'retention_templates.json');
+
+function getStoredRetentionTemplatesMap() {
+    try {
+        if (fs.existsSync(RETENTION_TEMPLATES_FILE)) {
+            const raw = fs.readFileSync(RETENTION_TEMPLATES_FILE, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') return parsed;
+        }
+    } catch (e) {
+        console.warn('[Retention Templates] Error reading retention_templates.json:', e.message);
+    }
+    return {};
+}
+
+function saveStoredRetentionTemplatesMap(map) {
+    try {
+        fs.writeFileSync(RETENTION_TEMPLATES_FILE, JSON.stringify(map, null, 2), 'utf8');
+        return true;
+    } catch (e) {
+        console.warn('[Retention Templates] Error writing retention_templates.json:', e.message);
+        return false;
+    }
+}
+
+app.get('/api/retention-templates/:staffId', (req, res) => {
+    res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    const staffId = String(req.params.staffId || '').trim();
+    if (!staffId) {
+        return res.status(400).json({ success: false, error: 'staffId is required.' });
+    }
+    const allMap = getStoredRetentionTemplatesMap();
+    const entry = allMap[staffId] || null;
+    res.json({
+        success: true,
+        staffId,
+        templates: entry?.templates || null,
+        updatedAt: entry?.updatedAt || null
+    });
+});
+
+app.post('/api/retention-templates/:staffId', (req, res) => {
+    try {
+        const staffId = String(req.params.staffId || '').trim();
+        const { templates, staffName } = req.body || {};
+        if (!staffId) {
+            return res.status(400).json({ success: false, error: 'staffId is required.' });
+        }
+        if (!Array.isArray(templates)) {
+            return res.status(400).json({ success: false, error: 'templates array is required.' });
+        }
+
+        const sanitized = templates
+            .filter(t => t && typeof t === 'object' && String(t.label || '').trim() && String(t.body || '').trim())
+            .map((t, idx) => ({
+                id: String(t.id || `tpl_${Date.now()}_${idx}`).trim(),
+                label: String(t.label).trim().slice(0, 80),
+                body: String(t.body).trim().slice(0, 2000),
+                buckets: Array.isArray(t.buckets) ? t.buckets.map(String) : ['hot', 'lmbnt', 'lqbnt', 'atbnty', 'snoozed_nope']
+            }));
+
+        const allMap = getStoredRetentionTemplatesMap();
+        const updatedAt = new Date().toISOString();
+        allMap[staffId] = {
+            staffId,
+            staffName: String(staffName || '').trim(),
+            templates: sanitized,
+            updatedAt
+        };
+        saveStoredRetentionTemplatesMap(allMap);
+        console.log(`✅ [Retention Templates] Saved ${sanitized.length} custom template(s) for staff #${staffId} (${staffName || 'Staff'})`);
+        res.json({ success: true, staffId, templates: sanitized, updatedAt });
+    } catch (err) {
+        console.error('❌ [Retention Templates] POST error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.delete('/api/retention-templates/:staffId', (req, res) => {
+    try {
+        const staffId = String(req.params.staffId || '').trim();
+        if (!staffId) {
+            return res.status(400).json({ success: false, error: 'staffId is required.' });
+        }
+        const allMap = getStoredRetentionTemplatesMap();
+        delete allMap[staffId];
+        saveStoredRetentionTemplatesMap(allMap);
+        res.json({ success: true, staffId, reset: true });
+    } catch (err) {
         res.status(500).json({ success: false, error: err.message });
     }
 });
