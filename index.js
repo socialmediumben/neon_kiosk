@@ -20,6 +20,7 @@ const {
     normalizeVerified,
     normalizeFunnelStage,
     normalizeLeadStatus,
+    normalizeMinorStatus,
     getRecommendedCooldownDays,
     computeRetentionMetrics
 } = require('./retentionLogic');
@@ -2439,6 +2440,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         outreachCooldownUntil: indexField('Outreach Cooldown Until'),
         photoAlbumUrl: indexField('Photo Album URL'),
         staffNotes: indexField('Staff Notes'),
+        minor: indexField('Minor'),
         interests: indexField('Interests')
     };
 
@@ -2526,6 +2528,8 @@ function toClientParticipant(rec) {
         photoAlbumUrl: rec.photoAlbumUrl,
         staffNotes: rec.staffNotes || '',
         pinnedNote: rec.pinnedNote || '',
+        minor: rec.minor || '',
+        isMinor: rec.minor === 'Yes',
         interests: rec.interests,
         totalCheckIns: rec.allCheckIns.length,
         lastCheckInDate: rec.lastCheckInDate,
@@ -2701,6 +2705,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     if (meta.outreachCooldownUntil?.id) accountOutputFields.push(Number(meta.outreachCooldownUntil.id));
     if (meta.photoAlbumUrl?.id) accountOutputFields.push(Number(meta.photoAlbumUrl.id));
     if (meta.staffNotes?.id) accountOutputFields.push(Number(meta.staffNotes.id));
+    if (meta.minor?.id) accountOutputFields.push(Number(meta.minor.id));
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
 
     const accountRows = await fetchPaginatedNeonSearch(
@@ -2813,6 +2818,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const cooldownKey = meta.outreachCooldownUntil?.displayName || 'Outreach Cooldown Until';
     const photoKey = meta.photoAlbumUrl?.displayName || 'Photo Album URL';
     const staffNotesKey = meta.staffNotes?.displayName || 'Staff Notes';
+    const minorKey = meta.minor?.displayName || 'Minor';
     const interestsKey = meta.interests?.displayName || 'Interests';
 
     for (const [accountId, acc] of accountsById.entries()) {
@@ -2828,6 +2834,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         const photoAlbumUrl = String(acc[photoKey] || '').trim();
         const staffNotes = String(acc[staffNotesKey] || '').trim();
         const pinnedNote = String(acc['Pinned Note'] || '').trim();
+        const minor = normalizeMinorStatus(acc[minorKey]);
 
         const firstName = String(acc['First Name'] || '').trim();
         const lastName = String(acc['Last Name'] || '').trim();
@@ -2863,6 +2870,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             photoAlbumUrl,
             staffNotes,
             pinnedNote,
+            minor,
             interests,
             allCheckIns,
             lastCheckInSubject: latestCheckIn?.subject || '',
@@ -2895,7 +2903,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             leadStatus: meta.leadStatus ? { id: meta.leadStatus.id, name: meta.leadStatus.name, options: meta.leadStatus.options } : null,
             outreachCooldownUntil: meta.outreachCooldownUntil ? { id: meta.outreachCooldownUntil.id, name: meta.outreachCooldownUntil.name } : null,
             photoAlbumUrl: meta.photoAlbumUrl ? { id: meta.photoAlbumUrl.id, name: meta.photoAlbumUrl.name } : null,
-            staffNotes: meta.staffNotes ? { id: meta.staffNotes.id, name: meta.staffNotes.name } : null
+            staffNotes: meta.staffNotes ? { id: meta.staffNotes.id, name: meta.staffNotes.name } : null,
+            minor: meta.minor ? { id: meta.minor.id, name: meta.minor.name, options: meta.minor.options } : null
         },
         missingFields: meta.missingFields || [],
         recordsById,
@@ -2928,6 +2937,7 @@ app.get('/api/retention-reports/fields', async (req, res) => {
                 outreachCooldownUntil: meta.outreachCooldownUntil,
                 photoAlbumUrl: meta.photoAlbumUrl,
                 staffNotes: meta.staffNotes,
+                minor: meta.minor,
                 interests: meta.interests
             }
         });
@@ -3000,6 +3010,7 @@ app.post('/api/retention-reports/update', async (req, res) => {
             clearCooldown,
             photoAlbumUrl,
             staffNotes,
+            minor,
             logOutreach,
             outreachChannel,
             outreachNote,
@@ -3117,6 +3128,13 @@ app.post('/api/retention-reports/update', async (req, res) => {
                 value: cleanNotes
             });
             updatedFields.staffNotes = cleanNotes;
+        }
+
+        // 6. Minor (Dropdown custom field: Yes / No / Unknown)
+        if (minor !== undefined) {
+            const normMinor = minor === '' || minor === null ? '' : normalizeMinorStatus(minor);
+            accountCustomFields.push(buildOptionFieldPatch(meta.minor, normMinor, 'Minor'));
+            updatedFields.minor = normMinor;
         }
 
         // Patch Neon Account Custom Fields
@@ -3278,6 +3296,9 @@ app.post('/api/retention-reports/update', async (req, res) => {
             }
             if (updatedFields.staffNotes !== undefined) {
                 cachedRec.staffNotes = updatedFields.staffNotes;
+            }
+            if (updatedFields.minor !== undefined) {
+                cachedRec.minor = updatedFields.minor;
             }
             if (createdOutreachRecord) {
                 cachedRec.outreachAttemptsCount = (cachedRec.outreachAttemptsCount || 0) + 1;

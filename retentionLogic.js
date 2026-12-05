@@ -241,6 +241,14 @@ function normalizeLeadStatus(raw) {
     return '';
 }
 
+function normalizeMinorStatus(raw) {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean === 'yes' || clean === 'true' || clean === '1') return 'Yes';
+    if (clean === 'no' || clean === 'false' || clean === '0') return 'No';
+    if (clean === 'unknown') return 'Unknown';
+    return '';
+}
+
 /**
  * Default Cold cooldown days for a given report bucket/source.
  */
@@ -401,6 +409,7 @@ module.exports = {
     normalizeVerified,
     normalizeFunnelStage,
     normalizeLeadStatus,
+    normalizeMinorStatus,
     getRecommendedCooldownDays,
     computeRetentionMetrics
 };
