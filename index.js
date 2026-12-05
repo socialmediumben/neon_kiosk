@@ -3321,6 +3321,8 @@ app.post('/api/retention-reports/update', async (req, res) => {
                 lqbnt: 'Quarter',
                 atbnty: 'Year',
                 outreach_interests: 'Event Outreach (Interests)',
+                outreach_events: 'Event Outreach (Events)',
+                outreach_combined: 'Event Outreach (Interests & Events)',
                 snoozed: 'Snoozed Follow-Up',
                 nope: 'Nope'
             };
@@ -4022,6 +4024,209 @@ app.post('/api/secret-bubble/disconnect', async (req, res) => {
         });
     } catch (err) {
         console.error('❌ [Secret Bubble API] disconnect error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// Outreach Reports: Live Neon Events & Event Registrations API (5m cached)
+// ============================================================================
+const OUTREACH_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
+let outreachEventsCache = { timestamp: 0, events: [] };
+const outreachEventRegistrationsCache = new Map(); // eventId -> { timestamp, eventId, totalRegistrants, attendedCount, registrants }
+
+function isCanceledRegistrationStatus(status) {
+    const s = String(status || '').trim().toUpperCase();
+    return ['CANCELED', 'CANCELLED', 'FAILED', 'REFUNDED', 'DECLINED', 'VOIDED', 'DELETED'].includes(s);
+}
+
+app.get('/api/outreach/events', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const now = Date.now();
+
+        if (!forceRefresh && outreachEventsCache.timestamp > 0 && now - outreachEventsCache.timestamp < OUTREACH_EVENTS_CACHE_TTL_MS) {
+            return res.json({ success: true, cached: true, events: outreachEventsCache.events });
+        }
+
+        const apiBase = getNeonApiUrl();
+        const allEvents = [];
+        let currentPage = 0;
+        let totalPages = 1;
+
+        while (currentPage < totalPages && currentPage < 20) {
+            if (currentPage > 0) await sleep(220);
+            const evRes = await neonFetchWithRetry(
+                `${apiBase}/events?pageSize=200&currentPage=${currentPage}`,
+                { method: 'GET' }
+            );
+            if (!evRes.ok) {
+                const errText = await evRes.text();
+                throw new Error(`Neon events fetch failed: HTTP ${evRes.status} - ${errText}`);
+            }
+            const data = await evRes.json();
+            const list = Array.isArray(data.events) ? data.events : [];
+            allEvents.push(...list);
+            totalPages = data.pagination?.totalPages ?? 1;
+            currentPage++;
+        }
+
+        const normalized = allEvents
+            .map((ev) => {
+                const startIso = parseFlexibleDateToISO(ev.startDate || ev.eventDates?.startDate);
+                const endIso = parseFlexibleDateToISO(ev.endDate || ev.eventDates?.endDate);
+                return {
+                    id: String(ev.id || '').trim(),
+                    name: String(ev.name || `Event #${ev.id}`).trim(),
+                    startDate: startIso,
+                    startDateFormatted: startIso ? formatISOToMMDDYY(startIso) : '',
+                    endDate: endIso,
+                    archived: Boolean(ev.archived),
+                    publishEvent: ev.publishEvent !== false,
+                    category: String(ev.category?.name || ev.category || '').trim()
+                };
+            })
+            .filter((ev) => ev.id && ev.name)
+            .sort((a, b) => {
+                if (a.archived !== b.archived) return a.archived ? 1 : -1;
+                if (a.startDate && b.startDate && a.startDate !== b.startDate) {
+                    return b.startDate.localeCompare(a.startDate);
+                }
+                if (a.startDate && !b.startDate) return -1;
+                if (!a.startDate && b.startDate) return 1;
+                return a.name.localeCompare(b.name);
+            });
+
+        outreachEventsCache = { timestamp: Date.now(), events: normalized };
+        console.log(`✅ [Outreach Events API] Loaded ${normalized.length} Neon events.`);
+        res.json({ success: true, cached: false, events: normalized });
+    } catch (err) {
+        console.error('❌ [Outreach Events API] GET /api/outreach/events error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+async function fetchRegistrationsForSingleEvent(eventId, forceRefresh = false) {
+    const cleanId = String(eventId || '').trim();
+    const now = Date.now();
+    const cached = outreachEventRegistrationsCache.get(cleanId);
+    if (!forceRefresh && cached && now - cached.timestamp < OUTREACH_EVENTS_CACHE_TTL_MS) {
+        return cached;
+    }
+
+    const apiBase = getNeonApiUrl();
+    const byAccount = new Map();
+    let currentPage = 0;
+    let totalPages = 1;
+
+    while (currentPage < totalPages && currentPage < 25) {
+        if (currentPage > 0) await sleep(220);
+        const regRes = await neonFetchWithRetry(
+            `${apiBase}/events/${encodeURIComponent(cleanId)}/eventRegistrations?pageSize=200&currentPage=${currentPage}`,
+            { method: 'GET' }
+        );
+        if (!regRes.ok) {
+            const errText = await regRes.text();
+            throw new Error(`Neon eventRegistrations fetch failed for event #${cleanId}: HTTP ${regRes.status} - ${errText}`);
+        }
+        const data = await regRes.json();
+        const regs = Array.isArray(data.eventRegistrations) ? data.eventRegistrations : [];
+
+        for (const reg of regs) {
+            const regDateIso = parseFlexibleDateToISO(reg.registrationDateTime);
+            const fallbackAccountId = String(reg.registrantAccountId || '').trim();
+            const tickets = Array.isArray(reg.tickets) ? reg.tickets : [];
+            let sawAnyAttendee = false;
+
+            for (const ticket of tickets) {
+                const attendees = Array.isArray(ticket.attendees) ? ticket.attendees : [];
+                for (const att of attendees) {
+                    sawAnyAttendee = true;
+                    if (isCanceledRegistrationStatus(att.registrationStatus)) continue;
+                    const accId = String(att.accountId || att.registrantAccountId || fallbackAccountId).trim();
+                    if (!accId) continue;
+
+                    const attDateIso = parseFlexibleDateToISO(att.registrationDate) || regDateIso;
+                    const attended = Boolean(att.markedAttended);
+                    const existing = byAccount.get(accId);
+                    if (existing) {
+                        existing.attended = existing.attended || attended;
+                        if (attDateIso && (!existing.registrationDate || attDateIso > existing.registrationDate)) {
+                            existing.registrationDate = attDateIso;
+                            existing.registrationDateFormatted = formatISOToMMDDYY(attDateIso);
+                        }
+                    } else {
+                        byAccount.set(accId, {
+                            accountId: accId,
+                            attended,
+                            registrationDate: attDateIso || null,
+                            registrationDateFormatted: attDateIso ? formatISOToMMDDYY(attDateIso) : '',
+                            status: String(att.registrationStatus || 'SUCCEEDED').trim()
+                        });
+                    }
+                }
+            }
+
+            if (!sawAnyAttendee && fallbackAccountId) {
+                if (!byAccount.has(fallbackAccountId)) {
+                    byAccount.set(fallbackAccountId, {
+                        accountId: fallbackAccountId,
+                        attended: false,
+                        registrationDate: regDateIso || null,
+                        registrationDateFormatted: regDateIso ? formatISOToMMDDYY(regDateIso) : '',
+                        status: 'SUCCEEDED'
+                    });
+                }
+            }
+        }
+
+        totalPages = data.pagination?.totalPages ?? 1;
+        currentPage++;
+    }
+
+    const registrants = Array.from(byAccount.values());
+    const attendedCount = registrants.filter((r) => r.attended).length;
+    const entry = {
+        timestamp: Date.now(),
+        eventId: cleanId,
+        totalRegistrants: registrants.length,
+        attendedCount,
+        registrants
+    };
+    outreachEventRegistrationsCache.set(cleanId, entry);
+    return entry;
+}
+
+app.get('/api/outreach/events/registrations', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const rawIds = String(req.query.eventIds || '').trim();
+        if (!rawIds) {
+            return res.json({ success: true, events: {} });
+        }
+
+        const eventIds = [...new Set(rawIds.split(',').map((s) => s.trim()).filter(Boolean))].slice(0, 25);
+        const eventsMap = {};
+
+        for (let i = 0; i < eventIds.length; i++) {
+            const evId = eventIds[i];
+            if (i > 0 && !outreachEventRegistrationsCache.has(evId)) {
+                await sleep(180);
+            }
+            const entry = await fetchRegistrationsForSingleEvent(evId, forceRefresh);
+            eventsMap[evId] = {
+                eventId: entry.eventId,
+                totalRegistrants: entry.totalRegistrants,
+                attendedCount: entry.attendedCount,
+                registrants: entry.registrants
+            };
+        }
+
+        res.json({ success: true, events: eventsMap });
+    } catch (err) {
+        console.error('❌ [Outreach Events API] GET /api/outreach/events/registrations error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
