@@ -24,6 +24,16 @@ const {
     getRecommendedCooldownDays,
     computeRetentionMetrics
 } = require('./retentionLogic');
+const {
+    getReciprocalSecretLabel,
+    parseBuddyBubbleJson,
+    serializeBuddyBubbleJson,
+    mergeBuddyIntoPayload,
+    parseSecretBubbleJson,
+    serializeSecretBubbleJson,
+    upsertSecretConnection,
+    removeSecretConnection
+} = require('./bubbleLogic');
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -2443,7 +2453,9 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         minor: indexField('Minor'),
         specialInterests: indexField('Special Interests'),
         interests: indexField('Interests'),
-        customInterests: indexField('Custom Interests')
+        customInterests: indexField('Custom Interests'),
+        buddyBubble: indexField('Buddy Bubble'),
+        secretBubble: indexField('Secret Bubble')
     };
 
     const missingFields = [];
@@ -2542,6 +2554,8 @@ function toClientParticipant(rec) {
         specialInterests: rec.specialInterests || [],
         interests: rec.interests,
         customInterests: rec.customInterests || '',
+        buddyBubble: rec.buddyBubble || { buddies: [], customBubbles: [] },
+        secretBubble: rec.secretBubble || [],
         totalCheckIns: rec.allCheckIns.length,
         firstCheckInDate: rec.firstCheckInDate || null,
         firstCheckInDateFormatted: rec.firstCheckInDate ? formatISOToMMDDYY(rec.firstCheckInDate) : '',
@@ -2731,6 +2745,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     if (meta.specialInterests?.id) accountOutputFields.push(Number(meta.specialInterests.id));
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
     if (meta.customInterests?.id) accountOutputFields.push(Number(meta.customInterests.id));
+    if (meta.buddyBubble?.id) accountOutputFields.push(Number(meta.buddyBubble.id));
+    if (meta.secretBubble?.id) accountOutputFields.push(Number(meta.secretBubble.id));
 
     const accountRows = await fetchPaginatedNeonSearch(
         '/accounts/search',
@@ -2846,6 +2862,16 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const specialInterestsKey = meta.specialInterests?.displayName || 'Special Interests';
     const interestsKey = meta.interests?.displayName || 'Interests';
     const customInterestsKey = meta.customInterests?.displayName || 'Custom Interests';
+    const buddyBubbleKey = meta.buddyBubble?.displayName || 'Buddy Bubble';
+    const secretBubbleKey = meta.secretBubble?.displayName || 'Secret Bubble';
+
+    const getDisplayNameFromRow = (row, fallbackId) => {
+        if (!row) return `Account #${fallbackId}`;
+        const fn = String(row['First Name'] || '').trim();
+        const ln = String(row['Last Name'] || '').trim();
+        const pn = String(row['Preferred Name'] || '').trim();
+        return `${pn || fn} ${ln}`.trim() || `Account #${fallbackId}`;
+    };
 
     for (const [accountId, acc] of accountsById.entries()) {
         const allCheckIns = checkInsByAccount.get(accountId) || [];
@@ -2881,6 +2907,32 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             : [];
         const customInterests = String(acc[customInterestsKey] || '').trim();
 
+        const parsedBuddyBubble = parseBuddyBubbleJson(acc[buddyBubbleKey]);
+        const buddyBubble = {
+            buddies: parsedBuddyBubble.buddies.map(b => {
+                const targetRow = accountsById.get(b.accountId);
+                return {
+                    ...b,
+                    name: targetRow ? getDisplayNameFromRow(targetRow, b.accountId) : b.name
+                };
+            }),
+            customBubbles: parsedBuddyBubble.customBubbles.map(g => ({
+                id: g.id,
+                name: g.name,
+                icon: g.icon || '🫧',
+                memberCount: Array.isArray(g.memberAccountIds) ? g.memberAccountIds.length : 0
+            }))
+        };
+
+        const parsedSecretBubble = parseSecretBubbleJson(acc[secretBubbleKey]);
+        const secretBubble = parsedSecretBubble.connections.map(c => {
+            const targetRow = accountsById.get(c.accountId);
+            return {
+                ...c,
+                name: targetRow ? getDisplayNameFromRow(targetRow, c.accountId) : c.name
+            };
+        });
+
         const latestCheckIn = allCheckIns[0] || null;
         const latestOutreach = outreachList[0] || null;
         const latestGeneralActivity = generalActivities[0] || null;
@@ -2906,6 +2958,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             specialInterests,
             interests,
             customInterests,
+            buddyBubble,
+            secretBubble,
             allCheckIns,
             lastCheckInSubject: latestCheckIn?.subject || '',
             lastCheckInType: latestCheckIn?.type || null,
@@ -2941,7 +2995,9 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             minor: meta.minor ? { id: meta.minor.id, name: meta.minor.name, options: meta.minor.options } : null,
             specialInterests: meta.specialInterests ? { id: meta.specialInterests.id, name: meta.specialInterests.name, options: meta.specialInterests.options } : null,
             interests: meta.interests ? { id: meta.interests.id, name: meta.interests.name, options: meta.interests.options } : null,
-            customInterests: meta.customInterests ? { id: meta.customInterests.id, name: meta.customInterests.name } : null
+            customInterests: meta.customInterests ? { id: meta.customInterests.id, name: meta.customInterests.name } : null,
+            buddyBubble: meta.buddyBubble ? { id: meta.buddyBubble.id, name: meta.buddyBubble.name } : null,
+            secretBubble: meta.secretBubble ? { id: meta.secretBubble.id, name: meta.secretBubble.name } : null
         },
         missingFields: meta.missingFields || [],
         recordsById,
@@ -2977,7 +3033,9 @@ app.get('/api/retention-reports/fields', async (req, res) => {
                 minor: meta.minor,
                 specialInterests: meta.specialInterests,
                 interests: meta.interests,
-                customInterests: meta.customInterests
+                customInterests: meta.customInterests,
+                buddyBubble: meta.buddyBubble,
+                secretBubble: meta.secretBubble
             }
         });
     } catch (err) {
@@ -3629,6 +3687,341 @@ app.delete('/api/retention-templates/:staffId', (req, res) => {
         saveStoredRetentionTemplatesMap(allMap);
         res.json({ success: true, staffId, reset: true });
     } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// Neon One Cloud Sync: Buddy Bubble (Field 133, User-Generated) &
+// Secret Bubble (Field 134, Staff-Only Private Connections)
+// ============================================================================
+async function resolveBubbleFieldMeta(fieldKey, fieldLabel) {
+    let meta = await getRetentionFieldMeta(false);
+    if (!meta[fieldKey]) {
+        meta = await getRetentionFieldMeta(true);
+    }
+    if (!meta[fieldKey]?.id) {
+        throw new Error(`Neon custom field "${fieldLabel}" was not found. Make sure it exists as an Account Multi-Line Text field.`);
+    }
+    return meta[fieldKey];
+}
+
+async function fetchNeonAccountForBubble(accountId) {
+    const apiBase = getNeonApiUrl();
+    const res = await neonFetchWithRetry(`${apiBase}/accounts/${encodeURIComponent(accountId)}`, {
+        method: 'GET'
+    });
+    if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Failed to fetch Neon account #${accountId}: HTTP ${res.status} - ${errText}`);
+    }
+    const data = await res.json();
+    const ind = data.individualAccount || data.companyAccount || {};
+    const contact = ind.primaryContact || {};
+    const first = String(contact.firstName || '').trim();
+    const last = String(contact.lastName || '').trim();
+    const pref = String(contact.preferredName || '').trim();
+    const displayName = `${pref || first} ${last}`.trim() || `Account #${accountId}`;
+    const customFields = Array.isArray(ind.accountCustomFields) ? ind.accountCustomFields : [];
+    return { displayName, customFields };
+}
+
+function extractCustomFieldValue(customFields, fieldId, fieldName) {
+    const targetId = String(fieldId || '').trim();
+    const targetName = String(fieldName || '').trim().toLowerCase();
+    const found = (customFields || []).find(
+        f => String(f.id || '') === targetId || String(f.name || '').trim().toLowerCase() === targetName
+    );
+    return found && found.value !== undefined && found.value !== null ? String(found.value) : '';
+}
+
+async function patchNeonBubbleField(accountId, fieldId, serializedValue) {
+    const apiBase = getNeonApiUrl();
+    const res = await neonFetchWithRetry(`${apiBase}/accounts/${encodeURIComponent(accountId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+            individualAccount: {
+                accountCustomFields: [
+                    {
+                        id: String(fieldId),
+                        value: serializedValue
+                    }
+                ]
+            }
+        })
+    });
+    if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Failed to patch Neon field #${fieldId} on account #${accountId}: HTTP ${res.status} - ${errText}`);
+    }
+}
+
+function updateCachedBuddyBubble(accountId, parsedPayload) {
+    const cachedRec = retentionReportsCache.recordsById.get(String(accountId));
+    if (!cachedRec) return null;
+    cachedRec.buddyBubble = {
+        buddies: (parsedPayload.buddies || []).map(b => {
+            const target = retentionReportsCache.recordsById.get(String(b.accountId));
+            return { ...b, name: target?.name || b.name };
+        }),
+        customBubbles: (parsedPayload.customBubbles || []).map(g => ({
+            id: g.id,
+            name: g.name,
+            icon: g.icon || '🫧',
+            memberCount: Array.isArray(g.memberAccountIds) ? g.memberAccountIds.length : 0
+        }))
+    };
+    return toClientParticipant(cachedRec);
+}
+
+function updateCachedSecretBubble(accountId, parsedPayload) {
+    const cachedRec = retentionReportsCache.recordsById.get(String(accountId));
+    if (!cachedRec) return null;
+    cachedRec.secretBubble = (parsedPayload.connections || []).map(c => {
+        const target = retentionReportsCache.recordsById.get(String(c.accountId));
+        return { ...c, name: target?.name || c.name };
+    });
+    return toClientParticipant(cachedRec);
+}
+
+// GET /api/buddy-bubble/:accountId — Member-generated Buddy Bubble + Custom Bubbles from Neon One
+app.get('/api/buddy-bubble/:accountId', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const accountId = String(req.params.accountId || '').trim();
+        if (!accountId) {
+            return res.status(400).json({ success: false, error: 'accountId is required.' });
+        }
+
+        const fieldDef = await resolveBubbleFieldMeta('buddyBubble', 'Buddy Bubble');
+        const { customFields } = await fetchNeonAccountForBubble(accountId);
+        const rawVal = extractCustomFieldValue(customFields, fieldDef.id, fieldDef.name);
+        const parsed = parseBuddyBubbleJson(rawVal);
+
+        res.json({
+            success: true,
+            accountId,
+            updatedAt: parsed.updatedAt,
+            buddies: parsed.buddies,
+            customBubbles: parsed.customBubbles
+        });
+    } catch (err) {
+        console.error('❌ [Buddy Bubble API] GET error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// POST /api/buddy-bubble/:accountId — Sync Member-generated Buddy Bubble JSON directly to Neon One
+app.post('/api/buddy-bubble/:accountId', async (req, res) => {
+    try {
+        const accountId = String(req.params.accountId || '').trim();
+        if (!accountId) {
+            return res.status(400).json({ success: false, error: 'accountId is required.' });
+        }
+
+        const { buddies, customBubbles, reciprocalBuddy } = req.body || {};
+        const fieldDef = await resolveBubbleFieldMeta('buddyBubble', 'Buddy Bubble');
+
+        // Read existing Neon payload if caller only sent buddies OR only sent customBubbles
+        let existingParsed = { v: 1, updatedAt: null, buddies: [], customBubbles: [] };
+        if (buddies === undefined || customBubbles === undefined) {
+            const { customFields } = await fetchNeonAccountForBubble(accountId);
+            const rawVal = extractCustomFieldValue(customFields, fieldDef.id, fieldDef.name);
+            existingParsed = parseBuddyBubbleJson(rawVal);
+        }
+
+        const nextPayload = {
+            v: 1,
+            updatedAt: new Date().toISOString(),
+            buddies: Array.isArray(buddies) ? buddies : existingParsed.buddies,
+            customBubbles: Array.isArray(customBubbles) ? customBubbles : existingParsed.customBubbles
+        };
+
+        const serialized = serializeBuddyBubbleJson(nextPayload);
+        await patchNeonBubbleField(accountId, fieldDef.id, serialized);
+        const savedParsed = parseBuddyBubbleJson(serialized);
+        updateCachedBuddyBubble(accountId, savedParsed);
+
+        // Optional bidirectional sync: add User A into User B's Neon Buddy Bubble field too
+        let reciprocalSynced = false;
+        if (reciprocalBuddy && reciprocalBuddy.targetAccountId && reciprocalBuddy.myProfile) {
+            const targetId = String(reciprocalBuddy.targetAccountId).trim();
+            if (targetId && targetId.toLowerCase() !== accountId.toLowerCase()) {
+                try {
+                    const { customFields: targetFields } = await fetchNeonAccountForBubble(targetId);
+                    const targetRaw = extractCustomFieldValue(targetFields, fieldDef.id, fieldDef.name);
+                    const mergedTarget = mergeBuddyIntoPayload(targetRaw, reciprocalBuddy.myProfile, targetId);
+                    const targetSerialized = serializeBuddyBubbleJson(mergedTarget);
+                    await patchNeonBubbleField(targetId, fieldDef.id, targetSerialized);
+                    updateCachedBuddyBubble(targetId, parseBuddyBubbleJson(targetSerialized));
+                    reciprocalSynced = true;
+                } catch (recErr) {
+                    console.warn(`⚠️ [Buddy Bubble API] Reciprocal sync to #${targetId} failed:`, recErr.message);
+                }
+            }
+        }
+
+        console.log(
+            `✅ [Buddy Bubble API] Synced Neon Field #${fieldDef.id} for account #${accountId} ` +
+            `(${savedParsed.buddies.length} buddies, ${savedParsed.customBubbles.length} groups` +
+            `${reciprocalSynced ? ' + reciprocal synced' : ''})`
+        );
+
+        res.json({
+            success: true,
+            accountId,
+            updatedAt: savedParsed.updatedAt,
+            buddies: savedParsed.buddies,
+            customBubbles: savedParsed.customBubbles,
+            reciprocalSynced
+        });
+    } catch (err) {
+        console.error('❌ [Buddy Bubble API] POST error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// POST /api/secret-bubble/connect — Staff-only bidirectional connection stored in Neon "Secret Bubble" (Field 134)
+app.post('/api/secret-bubble/connect', async (req, res) => {
+    try {
+        const {
+            accountIdA,
+            accountIdB,
+            label = 'Friend',
+            reciprocalLabel,
+            note = '',
+            staffName = 'Staff'
+        } = req.body || {};
+
+        const idA = String(accountIdA || '').trim();
+        const idB = String(accountIdB || '').trim();
+        if (!idA || !idB) {
+            return res.status(400).json({ success: false, error: 'Both accountIdA and accountIdB are required.' });
+        }
+        if (idA.toLowerCase() === idB.toLowerCase()) {
+            return res.status(400).json({ success: false, error: 'Cannot connect an account to itself.' });
+        }
+
+        const fieldDef = await resolveBubbleFieldMeta('secretBubble', 'Secret Bubble');
+        const [accA, accB] = await Promise.all([
+            fetchNeonAccountForBubble(idA),
+            fetchNeonAccountForBubble(idB)
+        ]);
+
+        const cleanLabel = String(label || 'Friend').trim() || 'Friend';
+        const inverseLabel = String(reciprocalLabel || getReciprocalSecretLabel(cleanLabel)).trim() || cleanLabel;
+        const cleanNote = String(note || '').trim();
+        const cleanStaff = String(staffName || 'Staff').trim();
+        const nowIso = new Date().toISOString();
+
+        const rawA = extractCustomFieldValue(accA.customFields, fieldDef.id, fieldDef.name);
+        const rawB = extractCustomFieldValue(accB.customFields, fieldDef.id, fieldDef.name);
+
+        const nextA = upsertSecretConnection(
+            rawA,
+            {
+                accountId: idB,
+                name: accB.displayName,
+                label: cleanLabel,
+                note: cleanNote,
+                addedBy: cleanStaff,
+                addedAt: nowIso
+            },
+            idA
+        );
+
+        const nextB = upsertSecretConnection(
+            rawB,
+            {
+                accountId: idA,
+                name: accA.displayName,
+                label: inverseLabel,
+                note: cleanNote,
+                addedBy: cleanStaff,
+                addedAt: nowIso
+            },
+            idB
+        );
+
+        const serializedA = serializeSecretBubbleJson(nextA);
+        const serializedB = serializeSecretBubbleJson(nextB);
+
+        await Promise.all([
+            patchNeonBubbleField(idA, fieldDef.id, serializedA),
+            patchNeonBubbleField(idB, fieldDef.id, serializedB)
+        ]);
+
+        const participantA = updateCachedSecretBubble(idA, parseSecretBubbleJson(serializedA));
+        const participantB = updateCachedSecretBubble(idB, parseSecretBubbleJson(serializedB));
+
+        console.log(
+            `✅ [Secret Bubble API] Connected #${idA} (${accA.displayName}) ↔ #${idB} (${accB.displayName}) ` +
+            `as "${cleanLabel}" / "${inverseLabel}" by ${cleanStaff}`
+        );
+
+        res.json({
+            success: true,
+            accountIdA: idA,
+            accountIdB: idB,
+            label: cleanLabel,
+            reciprocalLabel: inverseLabel,
+            secretBubbleA: parseSecretBubbleJson(serializedA).connections,
+            secretBubbleB: parseSecretBubbleJson(serializedB).connections,
+            participantA,
+            participantB
+        });
+    } catch (err) {
+        console.error('❌ [Secret Bubble API] connect error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// POST /api/secret-bubble/disconnect — Remove staff-only Secret Bubble link from both Neon accounts
+app.post('/api/secret-bubble/disconnect', async (req, res) => {
+    try {
+        const { accountIdA, accountIdB } = req.body || {};
+        const idA = String(accountIdA || '').trim();
+        const idB = String(accountIdB || '').trim();
+        if (!idA || !idB) {
+            return res.status(400).json({ success: false, error: 'Both accountIdA and accountIdB are required.' });
+        }
+
+        const fieldDef = await resolveBubbleFieldMeta('secretBubble', 'Secret Bubble');
+        const [accA, accB] = await Promise.all([
+            fetchNeonAccountForBubble(idA),
+            fetchNeonAccountForBubble(idB)
+        ]);
+
+        const rawA = extractCustomFieldValue(accA.customFields, fieldDef.id, fieldDef.name);
+        const rawB = extractCustomFieldValue(accB.customFields, fieldDef.id, fieldDef.name);
+
+        const nextA = removeSecretConnection(rawA, idB);
+        const nextB = removeSecretConnection(rawB, idA);
+
+        const serializedA = serializeSecretBubbleJson(nextA);
+        const serializedB = serializeSecretBubbleJson(nextB);
+
+        await Promise.all([
+            patchNeonBubbleField(idA, fieldDef.id, serializedA),
+            patchNeonBubbleField(idB, fieldDef.id, serializedB)
+        ]);
+
+        const participantA = updateCachedSecretBubble(idA, parseSecretBubbleJson(serializedA));
+        const participantB = updateCachedSecretBubble(idB, parseSecretBubbleJson(serializedB));
+
+        console.log(`✅ [Secret Bubble API] Disconnected #${idA} ↔ #${idB}`);
+
+        res.json({
+            success: true,
+            accountIdA: idA,
+            accountIdB: idB,
+            secretBubbleA: parseSecretBubbleJson(serializedA).connections,
+            secretBubbleB: parseSecretBubbleJson(serializedB).connections,
+            participantA,
+            participantB
+        });
+    } catch (err) {
+        console.error('❌ [Secret Bubble API] disconnect error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
