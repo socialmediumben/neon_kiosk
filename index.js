@@ -2933,7 +2933,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             photoAlbumUrl: meta.photoAlbumUrl ? { id: meta.photoAlbumUrl.id, name: meta.photoAlbumUrl.name } : null,
             staffNotes: meta.staffNotes ? { id: meta.staffNotes.id, name: meta.staffNotes.name } : null,
             minor: meta.minor ? { id: meta.minor.id, name: meta.minor.name, options: meta.minor.options } : null,
-            specialInterests: meta.specialInterests ? { id: meta.specialInterests.id, name: meta.specialInterests.name, options: meta.specialInterests.options } : null
+            specialInterests: meta.specialInterests ? { id: meta.specialInterests.id, name: meta.specialInterests.name, options: meta.specialInterests.options } : null,
+            interests: meta.interests ? { id: meta.interests.id, name: meta.interests.name, options: meta.interests.options } : null
         },
         missingFields: meta.missingFields || [],
         recordsById,
@@ -3253,6 +3254,7 @@ app.post('/api/retention-reports/update', async (req, res) => {
                 lmbnt: 'Month',
                 lqbnt: 'Quarter',
                 atbnty: 'Year',
+                outreach_interests: 'Event Outreach (Interests)',
                 snoozed: 'Snoozed Follow-Up',
                 nope: 'Nope'
             };
