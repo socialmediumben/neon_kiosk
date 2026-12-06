@@ -2455,6 +2455,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         specialInterests: indexField('Special Interests'),
         interests: indexField('Interests'),
         customInterests: indexField('Custom Interests'),
+        tapCard: indexField('Tap Card'),
         buddyBubble: indexField('Buddy Bubble'),
         secretBubble: indexField('Secret Bubble')
     };
@@ -2555,6 +2556,7 @@ function toClientParticipant(rec) {
         specialInterests: rec.specialInterests || [],
         interests: rec.interests,
         customInterests: rec.customInterests || '',
+        tapCard: rec.tapCard || '',
         buddyBubble: rec.buddyBubble || { buddies: [], customBubbles: [] },
         secretBubble: rec.secretBubble || [],
         totalCheckIns: rec.allCheckIns.length,
@@ -2746,6 +2748,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     if (meta.specialInterests?.id) accountOutputFields.push(Number(meta.specialInterests.id));
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
     if (meta.customInterests?.id) accountOutputFields.push(Number(meta.customInterests.id));
+    if (meta.tapCard?.id) accountOutputFields.push(Number(meta.tapCard.id));
     if (meta.buddyBubble?.id) accountOutputFields.push(Number(meta.buddyBubble.id));
     if (meta.secretBubble?.id) accountOutputFields.push(Number(meta.secretBubble.id));
 
@@ -2863,6 +2866,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const specialInterestsKey = meta.specialInterests?.displayName || 'Special Interests';
     const interestsKey = meta.interests?.displayName || 'Interests';
     const customInterestsKey = meta.customInterests?.displayName || 'Custom Interests';
+    const tapCardKey = meta.tapCard?.displayName || 'Tap Card';
     const buddyBubbleKey = meta.buddyBubble?.displayName || 'Buddy Bubble';
     const secretBubbleKey = meta.secretBubble?.displayName || 'Secret Bubble';
 
@@ -2907,6 +2911,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             ? String(rawInterests).split(/[|;,]+/).map(s => s.trim()).filter(Boolean)
             : [];
         const customInterests = String(acc[customInterestsKey] || '').trim();
+        const tapCard = String(acc[tapCardKey] || '').trim();
 
         const parsedBuddyBubble = parseBuddyBubbleJson(acc[buddyBubbleKey]);
         const buddyBubble = {
@@ -2959,6 +2964,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             specialInterests,
             interests,
             customInterests,
+            tapCard,
             buddyBubble,
             secretBubble,
             allCheckIns,
@@ -2997,6 +3003,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             specialInterests: meta.specialInterests ? { id: meta.specialInterests.id, name: meta.specialInterests.name, options: meta.specialInterests.options } : null,
             interests: meta.interests ? { id: meta.interests.id, name: meta.interests.name, options: meta.interests.options } : null,
             customInterests: meta.customInterests ? { id: meta.customInterests.id, name: meta.customInterests.name } : null,
+            tapCard: meta.tapCard ? { id: meta.tapCard.id, name: meta.tapCard.name } : null,
             buddyBubble: meta.buddyBubble ? { id: meta.buddyBubble.id, name: meta.buddyBubble.name } : null,
             secretBubble: meta.secretBubble ? { id: meta.secretBubble.id, name: meta.secretBubble.name } : null
         },
@@ -3035,6 +3042,7 @@ app.get('/api/retention-reports/fields', async (req, res) => {
                 specialInterests: meta.specialInterests,
                 interests: meta.interests,
                 customInterests: meta.customInterests,
+                tapCard: meta.tapCard,
                 buddyBubble: meta.buddyBubble,
                 secretBubble: meta.secretBubble
             }
