@@ -4205,13 +4205,15 @@ app.post('/api/buddy-bubble/:accountId', async (req, res) => {
         const { buddies, customBubbles, reciprocalBuddy } = req.body || {};
         const fieldDef = await resolveBubbleFieldMeta('buddyBubble', 'Buddy Bubble');
 
-        // Read existing Neon payload if caller only sent buddies OR only sent customBubbles
-        let existingParsed = { v: 1, updatedAt: null, buddies: [], customBubbles: [] };
-        if (buddies === undefined || customBubbles === undefined) {
-            const { customFields } = await fetchNeonAccountForBubble(accountId);
-            const rawVal = extractCustomFieldValue(customFields, fieldDef.id, fieldDef.name);
-            existingParsed = parseBuddyBubbleJson(rawVal);
-        }
+        // Always read existing Neon payload + displayName for User A so we preserve partial fields
+        // AND automatically detect every buddy added for the first time for mutual reciprocal sync!
+        const { displayName: ownerDisplayName, customFields: ownerCustomFields } =
+            await fetchNeonAccountForBubble(accountId);
+        const existingRawVal = extractCustomFieldValue(ownerCustomFields, fieldDef.id, fieldDef.name);
+        const existingParsed = parseBuddyBubbleJson(existingRawVal);
+        const previousBuddyIds = new Set(
+            (existingParsed.buddies || []).map((b) => String(b.accountId || '').trim().toLowerCase())
+        );
 
         const nextPayload = {
             v: 1,
@@ -4225,29 +4227,64 @@ app.post('/api/buddy-bubble/:accountId', async (req, res) => {
         const savedParsed = parseBuddyBubbleJson(serialized);
         updateCachedBuddyBubble(accountId, savedParsed);
 
-        // Optional bidirectional sync: add User A into User B's Neon Buddy Bubble field too
-        let reciprocalSynced = false;
-        if (reciprocalBuddy && reciprocalBuddy.targetAccountId && reciprocalBuddy.myProfile) {
-            const targetId = String(reciprocalBuddy.targetAccountId).trim();
-            if (targetId && targetId.toLowerCase() !== accountId.toLowerCase()) {
-                try {
-                    const { customFields: targetFields } = await fetchNeonAccountForBubble(targetId);
-                    const targetRaw = extractCustomFieldValue(targetFields, fieldDef.id, fieldDef.name);
-                    const mergedTarget = mergeBuddyIntoPayload(targetRaw, reciprocalBuddy.myProfile, targetId);
-                    const targetSerialized = serializeBuddyBubbleJson(mergedTarget);
-                    await patchNeonBubbleField(targetId, fieldDef.id, targetSerialized);
-                    updateCachedBuddyBubble(targetId, parseBuddyBubbleJson(targetSerialized));
-                    reciprocalSynced = true;
-                } catch (recErr) {
-                    console.warn(`⚠️ [Buddy Bubble API] Reciprocal sync to #${targetId} failed:`, recErr.message);
-                }
+        // Enforce mutual first-time pairing in Neon One:
+        // Any buddy newly added to User A's Buddy Bubble for the first time (plus any explicit
+        // reciprocalBuddy target) automatically gets User A added into their Neon Buddy Bubble field too.
+        const reciprocalTargets = new Set();
+        for (const b of savedParsed.buddies || []) {
+            const bId = String(b.accountId || '').trim();
+            if (bId && !previousBuddyIds.has(bId.toLowerCase())) {
+                reciprocalTargets.add(bId);
             }
         }
+        if (reciprocalBuddy && reciprocalBuddy.targetAccountId) {
+            const explicitTarget = String(reciprocalBuddy.targetAccountId).trim();
+            if (explicitTarget) reciprocalTargets.add(explicitTarget);
+        }
+
+        const ownerBuddyProfile =
+            reciprocalBuddy && reciprocalBuddy.myProfile && typeof reciprocalBuddy.myProfile === 'object'
+                ? {
+                      ...reciprocalBuddy.myProfile,
+                      accountId: String(accountId),
+                      name: reciprocalBuddy.myProfile.name || ownerDisplayName,
+                      addedAt: reciprocalBuddy.myProfile.addedAt || new Date().toISOString()
+                  }
+                : {
+                      accountId: String(accountId),
+                      name: ownerDisplayName,
+                      addedAt: new Date().toISOString()
+                  };
+
+        const syncedTargetIds = [];
+        const targetsList = Array.from(reciprocalTargets).filter(
+            (tid) =>
+                tid.toLowerCase() !== accountId.toLowerCase() &&
+                /^\d+$/.test(tid) // Only patch real numeric Neon account IDs
+        );
+
+        for (let i = 0; i < targetsList.length; i++) {
+            const targetId = targetsList[i];
+            if (i > 0) await sleep(160);
+            try {
+                const { customFields: targetFields } = await fetchNeonAccountForBubble(targetId);
+                const targetRaw = extractCustomFieldValue(targetFields, fieldDef.id, fieldDef.name);
+                const mergedTarget = mergeBuddyIntoPayload(targetRaw, ownerBuddyProfile, targetId);
+                const targetSerialized = serializeBuddyBubbleJson(mergedTarget);
+                await patchNeonBubbleField(targetId, fieldDef.id, targetSerialized);
+                updateCachedBuddyBubble(targetId, parseBuddyBubbleJson(targetSerialized));
+                syncedTargetIds.push(targetId);
+            } catch (recErr) {
+                console.warn(`⚠️ [Buddy Bubble API] Reciprocal sync to #${targetId} failed:`, recErr.message);
+            }
+        }
+
+        const reciprocalSynced = syncedTargetIds.length > 0;
 
         console.log(
             `✅ [Buddy Bubble API] Synced Neon Field #${fieldDef.id} for account #${accountId} ` +
             `(${savedParsed.buddies.length} buddies, ${savedParsed.customBubbles.length} groups` +
-            `${reciprocalSynced ? ' + reciprocal synced' : ''})`
+            `${reciprocalSynced ? ` + mutual sync to #${syncedTargetIds.join(', #')}` : ''})`
         );
 
         res.json({
@@ -4256,7 +4293,8 @@ app.post('/api/buddy-bubble/:accountId', async (req, res) => {
             updatedAt: savedParsed.updatedAt,
             buddies: savedParsed.buddies,
             customBubbles: savedParsed.customBubbles,
-            reciprocalSynced
+            reciprocalSynced,
+            reciprocalAccountIds: syncedTargetIds
         });
     } catch (err) {
         console.error('❌ [Buddy Bubble API] POST error:', err.message);
