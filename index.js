@@ -3499,6 +3499,377 @@ app.post('/api/retention-reports/update', async (req, res) => {
     }
 });
 
+// Bulk-update one or more fields across multiple accounts (paced to stay safely within Neon API limits)
+app.post('/api/retention-reports/bulk-update', async (req, res) => {
+    try {
+        const {
+            accountIds,
+            verified,
+            funnelStage,
+            minor,
+            leadStatus,
+            cooldownDays,
+            clearCooldown,
+            specialInterests,
+            specialInterestsAction = 'add', // 'add' | 'remove' | 'replace'
+            appendStaffNote,
+            staffName = 'Staff',
+            staffSystemUserId
+        } = req.body || {};
+
+        const cleanIds = Array.isArray(accountIds)
+            ? [...new Set(accountIds.map(id => String(id || '').trim()).filter(Boolean))]
+            : [];
+
+        if (cleanIds.length === 0) {
+            return res.status(400).json({ success: false, error: 'At least one accountId is required.' });
+        }
+        if (cleanIds.length > 200) {
+            return res.status(400).json({ success: false, error: 'Bulk update is limited to 200 accounts at a time.' });
+        }
+
+        let meta = await getRetentionFieldMeta(false);
+        const todayISO = getLocalDateString();
+        const apiBase = getNeonApiUrl();
+
+        const buildOptionFieldPatch = (fieldDef, rawValue, fieldLabel) => {
+            if (!fieldDef) {
+                throw new Error(`Custom field "${fieldLabel}" was not found in Neon One.`);
+            }
+            const cleanVal = String(rawValue ?? '').trim();
+            if (!cleanVal) {
+                return { id: String(fieldDef.id), optionValues: [] };
+            }
+            const matchedOpt = fieldDef.optionsByName[cleanVal.toLowerCase()];
+            if (!matchedOpt) {
+                throw new Error(`Invalid option "${cleanVal}" for Neon custom field "${fieldLabel}".`);
+            }
+            return {
+                id: String(fieldDef.id),
+                optionValues: [{ id: String(matchedOpt.id), name: matchedOpt.name }]
+            };
+        };
+
+        // Pre-validate Special Interests options once (refresh meta if a newly-added option isn't cached yet)
+        const hasSpecialInterestsChange = Array.isArray(specialInterests) && (
+            specialInterestsAction === 'replace' || specialInterests.length > 0
+        );
+        let siMeta = meta.specialInterests;
+        let requestedSpecialOptions = [];
+
+        if (hasSpecialInterestsChange) {
+            if (!siMeta) {
+                meta = await getRetentionFieldMeta(true);
+                siMeta = meta.specialInterests;
+            }
+            if (!siMeta) {
+                return res.status(404).json({ success: false, error: 'Custom field "Special Interests" was not found in Neon One.' });
+            }
+            const cleanNames = [...new Set(specialInterests.map(s => String(s || '').trim()).filter(Boolean))];
+            let missing = [];
+            for (const name of cleanNames) {
+                const opt = siMeta.optionsByName[name.toLowerCase()];
+                if (opt) requestedSpecialOptions.push({ id: String(opt.id), name: opt.name });
+                else missing.push(name);
+            }
+            if (missing.length > 0) {
+                meta = await getRetentionFieldMeta(true);
+                siMeta = meta.specialInterests;
+                requestedSpecialOptions = [];
+                missing = [];
+                for (const name of cleanNames) {
+                    const opt = siMeta?.optionsByName?.[name.toLowerCase()];
+                    if (opt) requestedSpecialOptions.push({ id: String(opt.id), name: opt.name });
+                    else missing.push(name);
+                }
+            }
+            if (missing.length > 0) {
+                return res.status(400).json({ success: false, error: `Unknown Special Interest option(s): ${missing.join(', ')}` });
+            }
+        }
+
+        // Validate mandatory Special Interest when bulk-setting Funnel Stage to "Special Interests"
+        const normFunnelGlobal =
+            funnelStage !== undefined
+                ? (funnelStage === '' || funnelStage === null ? '' : normalizeFunnelStage(funnelStage))
+                : undefined;
+
+        if (normFunnelGlobal === 'Special Interests' && (!hasSpecialInterestsChange || requestedSpecialOptions.length === 0)) {
+            return res.status(400).json({
+                success: false,
+                error: 'Please pick at least one Special Interest when bulk-setting Funnel Stage to "Special Interests".'
+            });
+        }
+
+        const cleanAppendNote = appendStaffNote !== undefined ? String(appendStaffNote || '').trim() : '';
+        if (cleanAppendNote && !meta.staffNotes) {
+            return res.status(404).json({ success: false, error: 'Custom field "Staff Notes" was not found in Neon One.' });
+        }
+
+        const updatedParticipants = [];
+        const errors = [];
+
+        const processSingleAccount = async (cleanAccountId) => {
+            const cachedRec = retentionReportsCache.recordsById.get(cleanAccountId);
+            const accountCustomFields = [];
+            const updatedFields = {};
+
+            // 1. Verified
+            if (verified !== undefined) {
+                const normVerified = verified === '' || verified === null ? '' : normalizeVerified(verified);
+                accountCustomFields.push(buildOptionFieldPatch(meta.verified, normVerified, 'Verified'));
+                updatedFields.verified = normVerified || 'Unknown';
+                updatedFields.verifiedRaw = normVerified;
+            }
+
+            // 2. Funnel Stage
+            if (normFunnelGlobal !== undefined) {
+                accountCustomFields.push(buildOptionFieldPatch(meta.funnelStage, normFunnelGlobal, 'Funnel Stage'));
+                updatedFields.funnelStage = normFunnelGlobal;
+            }
+
+            // 3. Minor
+            if (minor !== undefined) {
+                const normMinor = minor === '' || minor === null ? '' : normalizeMinorStatus(minor);
+                accountCustomFields.push(buildOptionFieldPatch(meta.minor, normMinor, 'Minor'));
+                updatedFields.minor = normMinor;
+            }
+
+            // 4. Lead Status & Cooldown
+            let computedCooldownISO = undefined;
+            if (leadStatus !== undefined) {
+                const normLead = leadStatus === '' || leadStatus === null ? '' : normalizeLeadStatus(leadStatus);
+                accountCustomFields.push(buildOptionFieldPatch(meta.leadStatus, normLead, 'Lead Status'));
+                updatedFields.leadStatus = normLead;
+
+                if (normLead === 'Cold') {
+                    const parsedDays = Number(cooldownDays);
+                    const effectiveDays = !isNaN(parsedDays) && parsedDays > 0 ? Math.round(parsedDays) : 30;
+                    computedCooldownISO = addDaysToISO(todayISO, effectiveDays);
+                } else if (normLead === 'Hot' || normLead === '') {
+                    if (clearCooldown !== false) computedCooldownISO = '';
+                }
+            }
+            if (clearCooldown === true && computedCooldownISO === undefined) {
+                computedCooldownISO = '';
+            }
+            if (computedCooldownISO !== undefined) {
+                if (!meta.outreachCooldownUntil) {
+                    throw new Error('Custom field "Outreach Cooldown Until" was not found in Neon One.');
+                }
+                accountCustomFields.push({
+                    id: String(meta.outreachCooldownUntil.id),
+                    value: computedCooldownISO ? formatISOToNeonDate(computedCooldownISO) : ''
+                });
+                updatedFields.outreachCooldownUntil = computedCooldownISO || null;
+            }
+
+            // 5. Special Interests (add / remove / replace preserving each person's existing tags!)
+            if (hasSpecialInterestsChange) {
+                let existingNames = [];
+                if (cachedRec) {
+                    existingNames = [...(cachedRec.specialInterests || [])];
+                } else {
+                    const { customFields } = await fetchNeonAccountForBubble(cleanAccountId);
+                    const rawField = (customFields || []).find(
+                        f => String(f.id || '') === String(siMeta.id)
+                    );
+                    if (rawField && Array.isArray(rawField.optionValues)) {
+                        existingNames = rawField.optionValues.map(o => String(o.name || '').trim()).filter(Boolean);
+                    }
+                }
+
+                let finalNames = [];
+                const reqLowerSet = new Set(requestedSpecialOptions.map(o => o.name.toLowerCase()));
+                if (specialInterestsAction === 'replace') {
+                    finalNames = requestedSpecialOptions.map(o => o.name);
+                } else if (specialInterestsAction === 'remove') {
+                    finalNames = existingNames.filter(n => !reqLowerSet.has(n.toLowerCase()));
+                } else {
+                    // Default: 'add' — preserve existing + append missing requested options
+                    const seen = new Set();
+                    for (const name of [...existingNames, ...requestedSpecialOptions.map(o => o.name)]) {
+                        const key = name.toLowerCase();
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        finalNames.push(name);
+                    }
+                }
+
+                const effectiveFunnel = normFunnelGlobal !== undefined ? normFunnelGlobal : (cachedRec?.funnelStage || '');
+                if (effectiveFunnel === 'Special Interests' && finalNames.length === 0) {
+                    throw new Error('Cannot remove all Special Interests while Funnel Stage is "Special Interests".');
+                }
+
+                const resolvedOpts = finalNames
+                    .map(n => siMeta.optionsByName[n.toLowerCase()])
+                    .filter(Boolean)
+                    .map(o => ({ id: String(o.id), name: o.name }));
+
+                accountCustomFields.push({
+                    id: String(siMeta.id),
+                    optionValues: resolvedOpts
+                });
+                updatedFields.specialInterests = resolvedOpts.map(o => o.name);
+            }
+
+            // 6. Append Staff Note (never overwrites existing notes)
+            if (cleanAppendNote) {
+                let existingNotes = '';
+                if (cachedRec) {
+                    existingNotes = String(cachedRec.staffNotes || '').trim();
+                } else {
+                    const { customFields } = await fetchNeonAccountForBubble(cleanAccountId);
+                    existingNotes = extractCustomFieldValue(customFields, meta.staffNotes.id, meta.staffNotes.name).trim();
+                }
+                const stampedLine = `[${formatISOToMMDDYY(todayISO)}${staffName ? ` · ${String(staffName).trim()}` : ''}] ${cleanAppendNote}`;
+                const combinedNotes = existingNotes ? `${existingNotes}\n${stampedLine}` : stampedLine;
+                accountCustomFields.push({
+                    id: String(meta.staffNotes.id),
+                    value: combinedNotes
+                });
+                updatedFields.staffNotes = combinedNotes;
+            }
+
+            if (accountCustomFields.length === 0) {
+                throw new Error('No fields specified to update.');
+            }
+
+            const patchRes = await neonFetchWithRetry(`${apiBase}/accounts/${encodeURIComponent(cleanAccountId)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({
+                    individualAccount: {
+                        accountCustomFields
+                    }
+                })
+            });
+            if (!patchRes.ok) {
+                const errText = await patchRes.text();
+                throw new Error(`HTTP ${patchRes.status} - ${errText}`);
+            }
+
+            // Log Neon Activity if bulk-marking Nope / Hot / Cold
+            let createdOutreachRecord = null;
+            const shouldLogOutcome =
+                updatedFields.funnelStage === 'Nope' ||
+                updatedFields.leadStatus === 'Hot' ||
+                updatedFields.leadStatus === 'Cold';
+
+            if (shouldLogOutcome) {
+                const outcomeTag =
+                    updatedFields.funnelStage === 'Nope'
+                        ? 'Bulk Marked Nope'
+                        : updatedFields.leadStatus === 'Hot'
+                        ? 'Bulk Marked Hot'
+                        : `Bulk Marked Cold (${cooldownDays || 30}d)`;
+                const subject = `Retention Outreach: Bulk Update (${outcomeTag})`;
+                const fullNote = [
+                    `Outcome: ${outcomeTag}`,
+                    updatedFields.outreachCooldownUntil
+                        ? `Cooldown Until: ${formatISOToMMDDYY(updatedFields.outreachCooldownUntil)}`
+                        : '',
+                    staffName ? `Staff: ${String(staffName).trim()}` : ''
+                ]
+                    .filter(Boolean)
+                    .join(' | ');
+
+                const actPayload = {
+                    subject,
+                    status: { id: '4' },
+                    priority: 'Normal',
+                    activityDates: { startDate: todayISO, timeZone: { id: '82' } },
+                    clientAccount: [{ accountId: cleanAccountId }],
+                    note: fullNote
+                };
+                if (staffSystemUserId) actPayload.systemUserId = [String(staffSystemUserId)];
+
+                const actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                    method: 'POST',
+                    body: JSON.stringify(actPayload)
+                });
+                if (actRes.ok) {
+                    const actData = await actRes.json().catch(() => ({}));
+                    createdOutreachRecord = {
+                        activityId: String(actData.id || ''),
+                        date: todayISO,
+                        dateFormatted: formatISOToMMDDYY(todayISO),
+                        subject,
+                        note: fullNote,
+                        channel: 'Other',
+                        staffName: String(staffName || '').trim()
+                    };
+                }
+            }
+
+            if (cachedRec) {
+                if (updatedFields.verified !== undefined) {
+                    cachedRec.verified = updatedFields.verified;
+                    cachedRec.verifiedRaw = updatedFields.verifiedRaw;
+                }
+                if (updatedFields.funnelStage !== undefined) cachedRec.funnelStage = updatedFields.funnelStage;
+                if (updatedFields.minor !== undefined) cachedRec.minor = updatedFields.minor;
+                if (updatedFields.leadStatus !== undefined) cachedRec.leadStatus = updatedFields.leadStatus;
+                if (updatedFields.outreachCooldownUntil !== undefined) {
+                    cachedRec.outreachCooldownUntil = updatedFields.outreachCooldownUntil;
+                }
+                if (updatedFields.specialInterests !== undefined) {
+                    cachedRec.specialInterests = updatedFields.specialInterests;
+                }
+                if (updatedFields.staffNotes !== undefined) {
+                    cachedRec.staffNotes = updatedFields.staffNotes;
+                }
+                if (createdOutreachRecord) {
+                    cachedRec.outreachAttemptsCount = (cachedRec.outreachAttemptsCount || 0) + 1;
+                    cachedRec.lastOutreachDate = createdOutreachRecord.date;
+                    cachedRec.lastOutreachSubject = createdOutreachRecord.subject;
+                    cachedRec.lastOutreachNote = createdOutreachRecord.note;
+                    cachedRec.lastOutreachChannel = createdOutreachRecord.channel;
+                    cachedRec.recentOutreach = [createdOutreachRecord, ...(cachedRec.recentOutreach || [])];
+                }
+                recomputeRecord(cachedRec, todayISO);
+                updatedParticipants.push(toClientParticipant(cachedRec));
+            }
+        };
+
+        // Process in paced batches of 2 so Neon One's 5-concurrent limit is never exceeded
+        const BATCH_SIZE = 2;
+        for (let i = 0; i < cleanIds.length; i += BATCH_SIZE) {
+            if (i > 0) await sleep(180);
+            const batch = cleanIds.slice(i, i + BATCH_SIZE);
+            await Promise.all(
+                batch.map(async (id) => {
+                    try {
+                        await processSingleAccount(id);
+                    } catch (err) {
+                        errors.push({ accountId: id, error: err.message });
+                    }
+                })
+            );
+        }
+
+        const updatedSummary = summarizeRetentionRecords(retentionReportsCache.recordsById);
+        retentionReportsCache.summary = updatedSummary;
+
+        console.log(
+            `✅ [Retention Bulk API] Updated ${cleanIds.length - errors.length}/${cleanIds.length} accounts by ${staffName}` +
+            (errors.length > 0 ? ` (${errors.length} failed)` : '')
+        );
+
+        res.json({
+            success: errors.length < cleanIds.length,
+            totalRequested: cleanIds.length,
+            updatedCount: cleanIds.length - errors.length,
+            failedCount: errors.length,
+            errors,
+            participants: updatedParticipants,
+            summary: updatedSummary
+        });
+    } catch (err) {
+        console.error('❌ [Retention Bulk API] POST /api/retention-reports/bulk-update error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 // Add a new option to Neon One's "Special Interests" custom field via PUT /v2/customFields/{id}
 app.post('/api/retention-reports/special-interests/options', async (req, res) => {
     try {
