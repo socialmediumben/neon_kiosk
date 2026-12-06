@@ -13,6 +13,7 @@ const {
     formatISOToNeonDate,
     formatISOToMMDDYY,
     addDaysToISO,
+    diffDaysISO,
     classifyCheckInActivity,
     isRetentionOutreachActivity,
     isAppGeneratedActivity,
