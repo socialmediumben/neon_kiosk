@@ -2467,6 +2467,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         interests: indexField('Interests'),
         customInterests: indexField('Custom Interests'),
         tapCard: indexField('Tap Card'),
+        buddyBucks: indexField('Buddy Bucks'),
         buddyBubble: indexField('Buddy Bubble'),
         secretBubble: indexField('Secret Bubble')
     };
@@ -2568,6 +2569,7 @@ function toClientParticipant(rec) {
         interests: rec.interests,
         customInterests: rec.customInterests || '',
         tapCard: rec.tapCard || '',
+        buddyBucks: typeof rec.buddyBucks === 'number' ? rec.buddyBucks : null,
         buddyBubble: rec.buddyBubble || { buddies: [], customBubbles: [] },
         secretBubble: rec.secretBubble || [],
         totalCheckIns: rec.allCheckIns.length,
@@ -2760,6 +2762,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
     if (meta.customInterests?.id) accountOutputFields.push(Number(meta.customInterests.id));
     if (meta.tapCard?.id) accountOutputFields.push(Number(meta.tapCard.id));
+    if (meta.buddyBucks?.id) accountOutputFields.push(Number(meta.buddyBucks.id));
     if (meta.buddyBubble?.id) accountOutputFields.push(Number(meta.buddyBubble.id));
     if (meta.secretBubble?.id) accountOutputFields.push(Number(meta.secretBubble.id));
 
@@ -2878,6 +2881,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const interestsKey = meta.interests?.displayName || 'Interests';
     const customInterestsKey = meta.customInterests?.displayName || 'Custom Interests';
     const tapCardKey = meta.tapCard?.displayName || 'Tap Card';
+    const buddyBucksKey = meta.buddyBucks?.displayName || 'Buddy Bucks';
     const buddyBubbleKey = meta.buddyBubble?.displayName || 'Buddy Bubble';
     const secretBubbleKey = meta.secretBubble?.displayName || 'Secret Bubble';
 
@@ -2923,6 +2927,14 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             : [];
         const customInterests = String(acc[customInterestsKey] || '').trim();
         const tapCard = String(acc[tapCardKey] || '').trim();
+        const rawBuddyBucks = acc[buddyBucksKey];
+        let buddyBucks = null;
+        if (rawBuddyBucks !== undefined && rawBuddyBucks !== null && String(rawBuddyBucks).trim() !== '') {
+            const parsedBB = parseInt(String(rawBuddyBucks).replace(/[^0-9-]/g, ''), 10);
+            if (!isNaN(parsedBB) && parsedBB >= 0 && parsedBB < 1000000) {
+                buddyBucks = parsedBB;
+            }
+        }
 
         const parsedBuddyBubble = parseBuddyBubbleJson(acc[buddyBubbleKey]);
         const buddyBubble = {
@@ -2976,6 +2988,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             interests,
             customInterests,
             tapCard,
+            buddyBucks,
             buddyBubble,
             secretBubble,
             allCheckIns,
@@ -5582,6 +5595,560 @@ app.patch('/api/feedback/:activityId', async (req, res) => {
         res.json({ success: true, item: updatedItem });
     } catch (err) {
         console.error('❌ [App Feedback API] PATCH /api/feedback/:activityId error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// Staff Account Creation & Buddy Bucks Reward System APIs
+// ============================================================================
+
+app.post('/api/staff/accounts/create', async (req, res) => {
+    try {
+        if (!process.env.NEON_ORG_ID || !process.env.NEON_API_KEY) {
+            return res.status(500).json({ success: false, error: 'Neon API credentials are not configured.' });
+        }
+
+        const {
+            firstName,
+            lastName,
+            preferredName,
+            genderCode,
+            email,
+            phone,
+            verified,
+            minor,
+            funnelStage,
+            interests,
+            specialInterests,
+            tapCard,
+            staffNotes,
+            initialBuddyBucks,
+            logTourActivity,
+            tourActivitySubject,
+            tourActivityNote,
+            staffName,
+            staffSystemUserId
+        } = req.body || {};
+
+        const cleanFirst = String(firstName || '').trim();
+        const cleanLast = String(lastName || '').trim();
+        const cleanPref = String(preferredName || '').trim();
+        const cleanEmail = String(email || '').trim();
+        const cleanPhone = String(phone || '').trim();
+        const cleanTapCard = String(tapCard || '').trim();
+        const cleanStaffNotes = String(staffNotes || '').trim();
+        const cleanGenderCode = String(genderCode || '').trim();
+        const cleanStaffName = String(staffName || '').trim();
+        const cleanStaffUserId = staffSystemUserId ? String(staffSystemUserId).trim() : '';
+
+        if (!cleanFirst || !cleanLast) {
+            return res.status(400).json({
+                success: false,
+                error: 'First name and last name are required to create a participant account.'
+            });
+        }
+
+        const apiBase = getNeonApiUrl();
+        const todayISO = getLocalDateString();
+        const meta = await getRetentionFieldMeta(false);
+
+        const normVerified = normalizeVerified(verified || 'Known');
+        const normMinor = normalizeMinorStatus(minor || '');
+        const normFunnel = normalizeFunnelStage(funnelStage || '');
+        const starterBucks =
+            initialBuddyBucks !== undefined && initialBuddyBucks !== null && !isNaN(Number(initialBuddyBucks))
+                ? Math.max(0, Math.min(999999, Math.round(Number(initialBuddyBucks))))
+                : 50;
+
+        // Build Neon One Account Custom Fields
+        const accountCustomFields = [];
+        const addSingleOptionField = (fieldMeta, targetName) => {
+            if (!fieldMeta || !targetName) return;
+            const opt = fieldMeta.optionsByName[targetName.toLowerCase()];
+            if (opt) {
+                accountCustomFields.push({
+                    id: String(fieldMeta.id),
+                    optionValues: [{ id: String(opt.id), name: opt.name }]
+                });
+            }
+        };
+
+        if (normVerified) addSingleOptionField(meta.verified, normVerified);
+        if (normMinor) addSingleOptionField(meta.minor, normMinor);
+        if (normFunnel) addSingleOptionField(meta.funnelStage, normFunnel);
+
+        const cleanInterests = Array.isArray(interests)
+            ? interests.map((s) => String(s || '').trim()).filter(Boolean)
+            : [];
+        if (cleanInterests.length > 0 && meta.interests) {
+            const matchedOpts = cleanInterests
+                .map((name) => meta.interests.optionsByName[name.toLowerCase()])
+                .filter(Boolean)
+                .map((opt) => ({ id: String(opt.id), name: opt.name }));
+            if (matchedOpts.length > 0) {
+                accountCustomFields.push({
+                    id: String(meta.interests.id),
+                    optionValues: matchedOpts
+                });
+            }
+        }
+
+        const cleanSpecialInterests = Array.isArray(specialInterests)
+            ? specialInterests.map((s) => String(s || '').trim()).filter(Boolean)
+            : [];
+        if (cleanSpecialInterests.length > 0 && meta.specialInterests) {
+            const matchedOpts = cleanSpecialInterests
+                .map((name) => meta.specialInterests.optionsByName[name.toLowerCase()])
+                .filter(Boolean)
+                .map((opt) => ({ id: String(opt.id), name: opt.name }));
+            if (matchedOpts.length > 0) {
+                accountCustomFields.push({
+                    id: String(meta.specialInterests.id),
+                    optionValues: matchedOpts
+                });
+            }
+        }
+
+        if (cleanStaffNotes && meta.staffNotes) {
+            accountCustomFields.push({
+                id: String(meta.staffNotes.id),
+                value: cleanStaffNotes
+            });
+        }
+        if (cleanTapCard && meta.tapCard) {
+            accountCustomFields.push({
+                id: String(meta.tapCard.id),
+                value: cleanTapCard
+            });
+        }
+        const buddyBucksFieldId = meta.buddyBucks?.id || '121';
+        accountCustomFields.push({
+            id: String(buddyBucksFieldId),
+            value: String(starterBucks)
+        });
+
+        // Build Neon One Individual Account payload
+        const primaryContact = {
+            firstName: cleanFirst,
+            lastName: cleanLast
+        };
+        if (cleanPref) primaryContact.preferredName = cleanPref;
+        if (cleanEmail) primaryContact.email1 = cleanEmail;
+        if (cleanGenderCode) primaryContact.gender = { code: cleanGenderCode };
+        if (cleanPhone) {
+            primaryContact.addresses = [
+                {
+                    phone1: cleanPhone,
+                    phone1Type: 'Mobile',
+                    isPrimaryAddress: true
+                }
+            ];
+        }
+
+        const individualAccount = {
+            primaryContact,
+            sendSystemEmail: false,
+            accountCustomFields
+        };
+        if (cleanPhone) {
+            individualAccount.smsNumber = cleanPhone;
+        }
+
+        let createRes = await neonFetchWithRetry(`${apiBase}/accounts`, {
+            method: 'POST',
+            body: JSON.stringify({ individualAccount })
+        });
+
+        // Graceful fallback if Neon rejects smsNumber or gender code formatting
+        if (!createRes.ok && createRes.status === 400) {
+            const retryAccount = {
+                ...individualAccount,
+                primaryContact: { ...primaryContact }
+            };
+            delete retryAccount.smsNumber;
+            delete retryAccount.primaryContact.gender;
+            createRes = await neonFetchWithRetry(`${apiBase}/accounts`, {
+                method: 'POST',
+                body: JSON.stringify({ individualAccount: retryAccount })
+            });
+        }
+
+        const createText = await createRes.text();
+        let createData = null;
+        try {
+            createData = JSON.parse(createText);
+        } catch (_) {}
+
+        if (!createRes.ok) {
+            return res.status(createRes.status).json({
+                success: false,
+                error: createData?.message || createData?.error || createText || `Neon One rejected account creation (HTTP ${createRes.status}).`
+            });
+        }
+
+        const createdAccountId = String(createData?.id || createData?.accountId || '').trim();
+        if (!createdAccountId) {
+            return res.status(500).json({
+                success: false,
+                error: 'Neon One created the account, but did not return an Account ID.'
+            });
+        }
+
+        // Optionally log a Neon One Tour / Intake Activity attached to the new account & staff member
+        let activityId = null;
+        let createdActivityRecord = null;
+        let createdCheckInRecord = null;
+        const shouldLogActivity = logTourActivity !== false;
+        const cleanActivitySubject = String(tourActivitySubject || 'Makerspace Tour & Account Created').trim();
+
+        if (shouldLogActivity && cleanActivitySubject) {
+            const noteParts = [];
+            if (tourActivityNote && String(tourActivityNote).trim()) {
+                noteParts.push(String(tourActivityNote).trim());
+            } else if (cleanStaffNotes) {
+                noteParts.push(cleanStaffNotes);
+            } else {
+                noteParts.push('Account created in Staff Operations Hub.');
+            }
+            if (cleanStaffName) {
+                noteParts.push(`Staff: ${cleanStaffName}`);
+            }
+            const fullNote = noteParts.join(' | ');
+
+            const actPayload = {
+                subject: cleanActivitySubject,
+                status: { id: '4' }, // Completed
+                priority: 'Normal',
+                solicitationMethod: { id: '9' }, // In Person
+                activityDates: {
+                    startDate: todayISO,
+                    timeZone: { id: '82' }
+                },
+                clientAccount: [{ accountId: createdAccountId }],
+                note: fullNote
+            };
+            if (cleanStaffUserId) {
+                actPayload.systemUserId = [cleanStaffUserId];
+            }
+
+            let actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                method: 'POST',
+                body: JSON.stringify(actPayload)
+            });
+
+            if (!actRes.ok && actRes.status === 400) {
+                const fallbackAct = { ...actPayload };
+                delete fallbackAct.solicitationMethod;
+                actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                    method: 'POST',
+                    body: JSON.stringify(fallbackAct)
+                });
+            }
+
+            if (actRes.ok) {
+                const actData = await actRes.json().catch(() => ({}));
+                activityId = actData?.id ? String(actData.id) : null;
+                const classified = classifyCheckInActivity({ subject: cleanActivitySubject });
+                if (classified.isCheckIn) {
+                    createdCheckInRecord = {
+                        activityId: activityId || '',
+                        date: todayISO,
+                        dateFormatted: formatISOToMMDDYY(todayISO),
+                        subject: cleanActivitySubject,
+                        type: classified.kind
+                    };
+                } else {
+                    createdActivityRecord = {
+                        activityId: activityId || '',
+                        date: todayISO,
+                        dateFormatted: formatISOToMMDDYY(todayISO),
+                        subject: cleanActivitySubject,
+                        note: fullNote,
+                        method: 'In Person',
+                        status: 'Completed',
+                        staffName: cleanStaffName
+                    };
+                }
+            } else {
+                console.warn(`⚠️ [Staff Accounts API] Account #${createdAccountId} created, but tour activity failed: HTTP ${actRes.status}`);
+            }
+        }
+
+        const displayName = `${cleanPref || cleanFirst} ${cleanLast}`.trim();
+        const newRecord = {
+            accountId: createdAccountId,
+            firstName: cleanFirst,
+            lastName: cleanLast,
+            preferredName: cleanPref,
+            name: displayName,
+            email: cleanEmail,
+            phone: cleanPhone,
+            membershipStatus: '',
+            verified: normVerified === 'Known' ? 'Known' : 'Unknown',
+            verifiedRaw: normVerified,
+            funnelStage: normFunnel,
+            leadStatus: '',
+            outreachCooldownUntil: null,
+            photoAlbumUrl: '',
+            staffNotes: cleanStaffNotes,
+            pinnedNote: '',
+            minor: normMinor,
+            specialInterests: cleanSpecialInterests,
+            interests: cleanInterests,
+            customInterests: '',
+            tapCard: cleanTapCard,
+            buddyBucks: starterBucks,
+            buddyBubble: { buddies: [], customBubbles: [] },
+            secretBubble: [],
+            allCheckIns: createdCheckInRecord ? [createdCheckInRecord] : [],
+            lastCheckInSubject: createdCheckInRecord?.subject || '',
+            lastCheckInType: createdCheckInRecord?.type || null,
+            lastActivityDate: createdActivityRecord?.date || null,
+            lastActivitySubject: createdActivityRecord?.subject || '',
+            recentActivities: createdActivityRecord ? [createdActivityRecord] : [],
+            outreachAttemptsCount: 0,
+            lastOutreachDate: null,
+            lastOutreachSubject: '',
+            lastOutreachNote: '',
+            lastOutreachChannel: '',
+            recentOutreach: []
+        };
+
+        recomputeRecord(newRecord, todayISO);
+
+        let updatedSummary = null;
+        if (retentionReportsCache.recordsById) {
+            retentionReportsCache.recordsById.set(createdAccountId, newRecord);
+            retentionReportsCache.summary = summarizeRetentionRecords(retentionReportsCache.recordsById);
+            updatedSummary = retentionReportsCache.summary;
+        }
+
+        console.log(
+            `✅ [Staff Accounts API] Created Neon account #${createdAccountId} (${displayName})` +
+            `${activityId ? ` + Activity #${activityId}` : ''}`
+        );
+
+        res.json({
+            success: true,
+            accountId: createdAccountId,
+            activityId,
+            participant: toClientParticipant(newRecord),
+            summary: updatedSummary
+        });
+    } catch (err) {
+        console.error('❌ [Staff Accounts API] POST /api/staff/accounts/create error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.post('/api/staff/buddy-bucks/reward', async (req, res) => {
+    try {
+        if (!process.env.NEON_ORG_ID || !process.env.NEON_API_KEY) {
+            return res.status(500).json({ success: false, error: 'Neon API credentials are not configured.' });
+        }
+
+        const {
+            accountId,
+            amount,
+            eventCategory,
+            reason,
+            staffName,
+            staffSystemUserId
+        } = req.body || {};
+
+        const cleanAccountId = String(accountId || '').trim();
+        const cleanAmount = Math.round(Number(amount));
+        const cleanCategory = String(eventCategory || '').trim();
+        const cleanReason = String(reason || '').trim();
+        const cleanStaffName = String(staffName || '').trim();
+        const cleanStaffUserId = staffSystemUserId ? String(staffSystemUserId).trim() : '';
+
+        if (!cleanAccountId) {
+            return res.status(400).json({ success: false, error: 'Account ID is required.' });
+        }
+        if (!Number.isFinite(cleanAmount) || cleanAmount <= 0 || cleanAmount > 10000) {
+            return res.status(400).json({
+                success: false,
+                error: 'Buddy Bucks reward amount must be between 1 and 10,000.'
+            });
+        }
+        if (!cleanCategory && !cleanReason) {
+            return res.status(400).json({
+                success: false,
+                error: 'Please enter a reason or event for this Buddy Bucks reward.'
+            });
+        }
+
+        const apiBase = getNeonApiUrl();
+        const todayISO = getLocalDateString();
+        const meta = await getRetentionFieldMeta(false);
+        const buddyBucksFieldId = String(meta.buddyBucks?.id || '121');
+
+        // 1. Fetch live Neon account to read accurate current Buddy Bucks balance
+        const accRes = await neonFetchWithRetry(`${apiBase}/accounts/${encodeURIComponent(cleanAccountId)}`, {
+            method: 'GET'
+        });
+        if (!accRes.ok) {
+            const errText = await accRes.text();
+            return res.status(accRes.status).json({
+                success: false,
+                error: `Failed to fetch Neon account #${cleanAccountId}: ${errText}`
+            });
+        }
+        const accData = await accRes.json();
+        const ind = accData?.individualAccount || accData?.companyAccount || {};
+        const customFields = Array.isArray(ind.accountCustomFields) ? ind.accountCustomFields : [];
+        const bbField = customFields.find(
+            (cf) =>
+                String(cf.id) === buddyBucksFieldId ||
+                String(cf.name || '').trim().toLowerCase() === 'buddy bucks'
+        );
+
+        let previousBalance = 50; // Preserve 50 BB starter grant if account hasn't initialized Field 121 yet
+        let usedStarterBalance = true;
+        if (bbField && bbField.value !== undefined && bbField.value !== null && String(bbField.value).trim() !== '') {
+            const parsed = parseInt(String(bbField.value).replace(/[^0-9-]/g, ''), 10);
+            if (!isNaN(parsed) && parsed >= 0 && parsed < 1000000) {
+                previousBalance = parsed;
+                usedStarterBalance = false;
+            }
+        }
+
+        const newBalance = Math.max(0, Math.min(999999, previousBalance + cleanAmount));
+
+        // 2. Patch Buddy Bucks (Field 121) in Neon One
+        const patchRes = await neonFetchWithRetry(`${apiBase}/accounts/${encodeURIComponent(cleanAccountId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+                individualAccount: {
+                    accountCustomFields: [
+                        {
+                            id: buddyBucksFieldId,
+                            value: String(newBalance)
+                        }
+                    ]
+                }
+            })
+        });
+
+        if (!patchRes.ok) {
+            const errText = await patchRes.text();
+            return res.status(patchRes.status).json({
+                success: false,
+                error: `Failed to update Buddy Bucks in Neon One: ${errText}`
+            });
+        }
+
+        // 3. Create permanent Neon One Activity attached to BOTH the participant account & staff member
+        const eventSummary = cleanCategory || cleanReason.slice(0, 60);
+        const activitySubject = `Buddy Bucks Reward (+${cleanAmount} BB): ${eventSummary}`;
+        const noteParts = [
+            `Awarded +${cleanAmount} Buddy Bucks (Balance: ${previousBalance} -> ${newBalance} BB${usedStarterBalance ? ', included 50 BB starter' : ''})`
+        ];
+        if (cleanCategory) {
+            noteParts.push(`Event: ${cleanCategory}`);
+        }
+        if (cleanReason) {
+            noteParts.push(`Details: ${cleanReason}`);
+        }
+        if (cleanStaffName) {
+            noteParts.push(`Awarded by: ${cleanStaffName}`);
+        }
+        const fullNote = noteParts.join(' | ');
+
+        const activityPayload = {
+            subject: activitySubject,
+            status: { id: '4' }, // Completed
+            priority: 'Normal',
+            solicitationMethod: { id: '9' }, // In Person
+            activityDates: {
+                startDate: todayISO,
+                timeZone: { id: '82' }
+            },
+            clientAccount: [{ accountId: cleanAccountId }],
+            note: fullNote
+        };
+        if (cleanStaffUserId) {
+            activityPayload.systemUserId = [cleanStaffUserId];
+        }
+
+        let actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+            method: 'POST',
+            body: JSON.stringify(activityPayload)
+        });
+
+        if (!actRes.ok && actRes.status === 400) {
+            const fallbackPayload = { ...activityPayload };
+            delete fallbackPayload.solicitationMethod;
+            actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                method: 'POST',
+                body: JSON.stringify(fallbackPayload)
+            });
+        }
+
+        let activityId = null;
+        let activityLogged = false;
+        let createdActivityRecord = null;
+        if (actRes.ok) {
+            const actData = await actRes.json().catch(() => ({}));
+            activityId = actData?.id ? String(actData.id) : null;
+            activityLogged = true;
+            createdActivityRecord = {
+                activityId: activityId || '',
+                date: todayISO,
+                dateFormatted: formatISOToMMDDYY(todayISO),
+                subject: activitySubject,
+                note: fullNote,
+                method: 'In Person',
+                status: 'Completed',
+                staffName: cleanStaffName
+            };
+        } else {
+            const actErr = await actRes.text().catch(() => '');
+            console.warn(
+                `⚠️ [Buddy Bucks API] Updated #${cleanAccountId} to ${newBalance} BB, but activity log failed: HTTP ${actRes.status} - ${actErr}`
+            );
+        }
+
+        // 4. Update in-memory retentionReportsCache immediately so Contacts UI updates live
+        let updatedParticipant = null;
+        let updatedSummary = null;
+        const cachedRec = retentionReportsCache.recordsById?.get(cleanAccountId);
+        if (cachedRec) {
+            cachedRec.buddyBucks = newBalance;
+            if (createdActivityRecord) {
+                cachedRec.recentActivities = [
+                    createdActivityRecord,
+                    ...(cachedRec.recentActivities || [])
+                ];
+                cachedRec.lastActivityDate = createdActivityRecord.date;
+                cachedRec.lastActivitySubject = createdActivityRecord.subject;
+            }
+            updatedParticipant = toClientParticipant(cachedRec);
+            updatedSummary = retentionReportsCache.summary;
+        }
+
+        console.log(
+            `🪙 [Buddy Bucks API] Awarded +${cleanAmount} BB to #${cleanAccountId} (${previousBalance} -> ${newBalance} BB)` +
+            `${activityId ? ` | Activity #${activityId}` : ''} | Staff=${cleanStaffName || cleanStaffUserId || 'N/A'}`
+        );
+
+        res.json({
+            success: true,
+            accountId: cleanAccountId,
+            amountAwarded: cleanAmount,
+            previousBalance,
+            newBalance,
+            usedStarterBalance,
+            activityId,
+            activityLogged,
+            activitySubject,
+            participant: updatedParticipant,
+            summary: updatedSummary
+        });
+    } catch (err) {
+        console.error('❌ [Buddy Bucks API] POST /api/staff/buddy-bucks/reward error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
