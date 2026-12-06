@@ -4834,6 +4834,7 @@ async function buildOutreachClubsData(forceRefresh = false) {
             club.accounts.set(accountId, {
                 accountId,
                 checkedInToday: false,
+                checkedInThisWeek: false,
                 isActiveClubMember: false,
                 membershipLevelId: null,
                 membershipLevelName: '',
@@ -4865,13 +4866,16 @@ async function buildOutreachClubsData(forceRefresh = false) {
 
             const ciDate = parseFlexibleDateToISO(ci.date);
             if (ciDate) {
+                const diff = diffDaysISO(ciDate, todayISO);
                 if (ciDate === todayISO) {
                     entry.checkedInToday = true;
+                }
+                if (diff !== null && diff >= 0 && diff <= 7) {
+                    entry.checkedInThisWeek = true;
                 }
                 if (!entry.lastClubCheckInDate || ciDate > entry.lastClubCheckInDate) {
                     entry.lastClubCheckInDate = ciDate;
                     entry.lastClubCheckInDateFormatted = formatISOToMMDDYY(ciDate);
-                    const diff = diffDaysISO(ciDate, todayISO);
                     entry.daysSinceLastClubCheckIn = diff !== null ? Math.max(0, diff) : null;
                 }
             }
@@ -4989,23 +4993,23 @@ async function buildOutreachClubsData(forceRefresh = false) {
     const clubs = Array.from(clubsMap.values())
         .map((club) => {
             const records = [];
-            let todayCount = 0;
+            let thisWeekCount = 0;
             let activeMemberCount = 0;
-            let memberNotTodayCount = 0;
+            let memberNotThisWeekCount = 0;
             let lastMonthCount = 0;
             let everCount = 0;
 
             for (const entry of club.accounts.values()) {
                 let group = 'ever';
-                if (entry.checkedInToday) {
-                    group = 'checked_in_today';
-                    todayCount++;
+                if (entry.checkedInThisWeek) {
+                    group = 'checked_in_this_week';
+                    thisWeekCount++;
                 } else if (entry.isActiveClubMember) {
                     group = 'club_member';
-                    memberNotTodayCount++;
+                    memberNotThisWeekCount++;
                 } else if (
                     entry.daysSinceLastClubCheckIn !== null &&
-                    entry.daysSinceLastClubCheckIn >= 1 &&
+                    entry.daysSinceLastClubCheckIn > 7 &&
                     entry.daysSinceLastClubCheckIn <= 30
                 ) {
                     group = 'last_month';
@@ -5030,9 +5034,11 @@ async function buildOutreachClubsData(forceRefresh = false) {
                 name: club.name,
                 checkInSubjects: Array.from(club.checkInSubjects).sort(),
                 membershipLevels: Array.from(club.membershipLevels.values()),
-                todayCount,
+                thisWeekCount,
+                todayCount: thisWeekCount,
                 activeMemberCount,
-                memberNotTodayCount,
+                memberNotThisWeekCount,
+                memberNotTodayCount: memberNotThisWeekCount,
                 lastMonthCount,
                 everCount,
                 totalUniqueAccounts: records.length,
@@ -5040,7 +5046,7 @@ async function buildOutreachClubsData(forceRefresh = false) {
             };
         })
         .sort((a, b) => {
-            if (b.todayCount !== a.todayCount) return b.todayCount - a.todayCount;
+            if (b.thisWeekCount !== a.thisWeekCount) return b.thisWeekCount - a.thisWeekCount;
             if (b.activeMemberCount !== a.activeMemberCount) return b.activeMemberCount - a.activeMemberCount;
             if (b.totalUniqueAccounts !== a.totalUniqueAccounts) return b.totalUniqueAccounts - a.totalUniqueAccounts;
             return a.name.localeCompare(b.name);
