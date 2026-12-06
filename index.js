@@ -3323,6 +3323,7 @@ app.post('/api/retention-reports/update', async (req, res) => {
                 outreach_interests: 'Event Outreach (Interests)',
                 outreach_events: 'Event Outreach (Events)',
                 outreach_combined: 'Event Outreach (Interests & Events)',
+                outreach_clubs: 'Club Outreach',
                 snoozed: 'Snoozed Follow-Up',
                 nope: 'Nope'
             };
@@ -4598,6 +4599,348 @@ app.get('/api/outreach/events/registrations', async (req, res) => {
         res.json({ success: true, events: eventsMap });
     } catch (err) {
         console.error('❌ [Outreach Events API] GET /api/outreach/events/registrations error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// Outreach Club Report API (Club Check-Ins + Active Neon Club Memberships)
+// ============================================================================
+const OUTREACH_CLUBS_CACHE_TTL_MS = 5 * 60 * 1000;
+let outreachClubsCache = { timestamp: 0, referenceDate: '', clubs: [] };
+let outreachClubsBuildInFlight = null;
+
+function normalizeClubInfo(rawName) {
+    let cleaned = String(rawName || '').trim();
+    if (!cleaned) return null;
+
+    cleaned = cleaned.replace(/\s+check[\s-]*in$/i, '').trim();
+    cleaned = cleaned.replace(/\s+membership$/i, '').trim();
+    const withoutSponsored = cleaned.replace(/^sponsored\s+/i, '').trim();
+
+    let key = withoutSponsored
+        .toLowerCase()
+        .replace(/&/g, ' and ')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (!key || key === 'club') return null;
+
+    if (key === 'creative teens club' || key === 'creative teen club' || key === 'teens club') {
+        key = 'teen club';
+    }
+
+    let displayName = withoutSponsored;
+    if (key === 'teen club') {
+        displayName = 'Creative Teens Club';
+    } else if (key === 'drawing and storytelling club') {
+        displayName = 'Drawing & Storytelling Club';
+    }
+
+    return { key, displayName };
+}
+
+async function buildOutreachClubsData(forceRefresh = false) {
+    const now = Date.now();
+    const retentionFresh =
+        !forceRefresh &&
+        retentionReportsCache.timestamp > 0 &&
+        (now - retentionReportsCache.timestamp < RETENTION_REPORTS_CACHE_TTL_MS);
+
+    let retentionData;
+    if (retentionFresh) {
+        retentionData = retentionReportsCache;
+    } else {
+        if (!retentionBuildInFlight) {
+            retentionBuildInFlight = buildRetentionReportsCache(forceRefresh).finally(() => {
+                retentionBuildInFlight = null;
+            });
+        }
+        retentionData = await retentionBuildInFlight;
+    }
+
+    const todayISO = getLocalDateString();
+    const apiBase = getNeonApiUrl();
+
+    // Map<clubKey, { id, name, checkInSubjects: Set, membershipLevels: Map, accounts: Map }>
+    const clubsMap = new Map();
+    const ensureClub = (key, displayName) => {
+        if (!clubsMap.has(key)) {
+            clubsMap.set(key, {
+                id: key,
+                name: displayName,
+                checkInSubjects: new Set(),
+                membershipLevels: new Map(),
+                accounts: new Map()
+            });
+        }
+        return clubsMap.get(key);
+    };
+
+    const ensureClubAccount = (club, accountId) => {
+        if (!club.accounts.has(accountId)) {
+            club.accounts.set(accountId, {
+                accountId,
+                checkedInToday: false,
+                isActiveClubMember: false,
+                membershipLevelId: null,
+                membershipLevelName: '',
+                membershipTermStart: null,
+                membershipTermEnd: null,
+                membershipTermEndFormatted: '',
+                clubCheckInCount: 0,
+                lastClubCheckInDate: null,
+                lastClubCheckInDateFormatted: '',
+                daysSinceLastClubCheckIn: null
+            });
+        }
+        return club.accounts.get(accountId);
+    };
+
+    // 1. Scan ALL un-truncated club check-ins from retentionReportsCache
+    for (const [accountId, rec] of retentionData.recordsById.entries()) {
+        const checkIns = Array.isArray(rec.allCheckIns) ? rec.allCheckIns : [];
+        for (const ci of checkIns) {
+            if (ci.type !== 'club') continue;
+            const info = normalizeClubInfo(ci.subject);
+            if (!info) continue;
+
+            const club = ensureClub(info.key, info.displayName);
+            club.checkInSubjects.add(ci.subject);
+
+            const entry = ensureClubAccount(club, accountId);
+            entry.clubCheckInCount += 1;
+
+            const ciDate = parseFlexibleDateToISO(ci.date);
+            if (ciDate) {
+                if (ciDate === todayISO) {
+                    entry.checkedInToday = true;
+                }
+                if (!entry.lastClubCheckInDate || ciDate > entry.lastClubCheckInDate) {
+                    entry.lastClubCheckInDate = ciDate;
+                    entry.lastClubCheckInDateFormatted = formatISOToMMDDYY(ciDate);
+                    const diff = diffDaysISO(ciDate, todayISO);
+                    entry.daysSinceLastClubCheckIn = diff !== null ? Math.max(0, diff) : null;
+                }
+            }
+        }
+    }
+
+    // 2. Fetch active Club Membership Levels from Neon One
+    const clubLevelIdToClubKey = new Map();
+    const clubLevels = [];
+    try {
+        const lvlRes = await neonFetchWithRetry(
+            `${apiBase}/memberships/levels?status=ACTIVE`,
+            { method: 'GET' }
+        );
+        if (lvlRes.ok) {
+            const lvlData = await lvlRes.json();
+            const levels = Array.isArray(lvlData.membershipLevels) ? lvlData.membershipLevels : [];
+            for (const lvl of levels) {
+                const desc = String(lvl.description || lvl.name || '').trim();
+                if (!desc.toLowerCase().includes('club')) continue;
+                const info = normalizeClubInfo(desc);
+                if (!info) continue;
+
+                const lvlId = String(lvl.id || '').trim();
+                if (!lvlId) continue;
+
+                const club = ensureClub(info.key, info.displayName);
+                club.membershipLevels.set(lvlId, { id: lvlId, name: desc });
+                clubLevelIdToClubKey.set(lvlId, info.key);
+                clubLevels.push({ id: lvlId, name: desc, clubKey: info.key });
+            }
+        } else {
+            console.warn(`⚠️ [Outreach Clubs API] Failed fetching membership levels: HTTP ${lvlRes.status}`);
+        }
+    } catch (err) {
+        console.warn('⚠️ [Outreach Clubs API] Membership levels fetch error:', err.message);
+    }
+
+    // 3. Find all active accounts enrolled in any Club Membership Level, then verify exact active memberships
+    const candidateAccountIds = new Set();
+    for (let i = 0; i < clubLevels.length; i++) {
+        const lvl = clubLevels[i];
+        try {
+            if (i > 0) await sleep(180);
+            const rows = await fetchPaginatedNeonSearch(
+                '/accounts/search',
+                [
+                    { field: 'Membership Level', operator: 'EQUAL', value: lvl.id },
+                    { field: 'Account Current Membership Status', operator: 'EQUAL', value: 'Active' }
+                ],
+                ['Account ID'],
+                { pageSize: 200, maxPages: 5, delayMs: 200 }
+            );
+            for (const row of rows) {
+                const accId = String(row['Account ID'] || '').trim();
+                if (accId) candidateAccountIds.add(accId);
+            }
+        } catch (err) {
+            console.warn(`⚠️ [Outreach Clubs API] Account search failed for level ${lvl.id} (${lvl.name}):`, err.message);
+        }
+    }
+
+    const candidateList = Array.from(candidateAccountIds);
+    for (let i = 0; i < candidateList.length; i++) {
+        const accId = candidateList[i];
+        try {
+            if (i > 0) await sleep(140);
+            const memRes = await neonFetchWithRetry(
+                `${apiBase}/accounts/${encodeURIComponent(accId)}/memberships?pageSize=50&currentPage=0`,
+                { method: 'GET' }
+            );
+            if (!memRes.ok) continue;
+            const memData = await memRes.json();
+            const memberships = Array.isArray(memData.memberships) ? memData.memberships : [];
+
+            for (const m of memberships) {
+                if (m.isActive !== true) continue;
+                const statusUpper = String(m.status || '').trim().toUpperCase();
+                if (statusUpper && isCanceledRegistrationStatus(statusUpper)) continue;
+                if (statusUpper === 'PENDING') continue;
+
+                const lvlId = String(m.membershipLevel?.id || '').trim();
+                const lvlName = String(m.membershipLevel?.name || '').trim();
+                let clubKey = clubLevelIdToClubKey.get(lvlId);
+                if (!clubKey && lvlName.toLowerCase().includes('club')) {
+                    const fallbackInfo = normalizeClubInfo(lvlName);
+                    if (fallbackInfo) {
+                        ensureClub(fallbackInfo.key, fallbackInfo.displayName);
+                        clubKey = fallbackInfo.key;
+                    }
+                }
+                if (!clubKey) continue;
+
+                const club = clubsMap.get(clubKey);
+                if (!club) continue;
+
+                const entry = ensureClubAccount(club, accId);
+                entry.isActiveClubMember = true;
+                entry.membershipLevelId = lvlId || entry.membershipLevelId;
+                entry.membershipLevelName = lvlName || entry.membershipLevelName;
+                const termStart = parseFlexibleDateToISO(m.termStartDate);
+                const termEnd = parseFlexibleDateToISO(m.termEndDate);
+                entry.membershipTermStart = termStart || entry.membershipTermStart;
+                if (termEnd && (!entry.membershipTermEnd || termEnd > entry.membershipTermEnd)) {
+                    entry.membershipTermEnd = termEnd;
+                    entry.membershipTermEndFormatted = formatISOToMMDDYY(termEnd);
+                }
+            }
+        } catch (err) {
+            console.warn(`⚠️ [Outreach Clubs API] Membership verify error for account #${accId}:`, err.message);
+        }
+    }
+
+    // 4. Finalize club buckets with group assignments & summary counts
+    const clubs = Array.from(clubsMap.values())
+        .map((club) => {
+            const records = [];
+            let todayCount = 0;
+            let activeMemberCount = 0;
+            let memberNotTodayCount = 0;
+            let lastMonthCount = 0;
+            let everCount = 0;
+
+            for (const entry of club.accounts.values()) {
+                let group = 'ever';
+                if (entry.checkedInToday) {
+                    group = 'checked_in_today';
+                    todayCount++;
+                } else if (entry.isActiveClubMember) {
+                    group = 'club_member';
+                    memberNotTodayCount++;
+                } else if (
+                    entry.daysSinceLastClubCheckIn !== null &&
+                    entry.daysSinceLastClubCheckIn >= 1 &&
+                    entry.daysSinceLastClubCheckIn <= 30
+                ) {
+                    group = 'last_month';
+                    lastMonthCount++;
+                } else {
+                    group = 'ever';
+                    everCount++;
+                }
+
+                if (entry.isActiveClubMember) {
+                    activeMemberCount++;
+                }
+
+                records.push({
+                    ...entry,
+                    group
+                });
+            }
+
+            return {
+                id: club.id,
+                name: club.name,
+                checkInSubjects: Array.from(club.checkInSubjects).sort(),
+                membershipLevels: Array.from(club.membershipLevels.values()),
+                todayCount,
+                activeMemberCount,
+                memberNotTodayCount,
+                lastMonthCount,
+                everCount,
+                totalUniqueAccounts: records.length,
+                records
+            };
+        })
+        .sort((a, b) => {
+            if (b.todayCount !== a.todayCount) return b.todayCount - a.todayCount;
+            if (b.activeMemberCount !== a.activeMemberCount) return b.activeMemberCount - a.activeMemberCount;
+            if (b.totalUniqueAccounts !== a.totalUniqueAccounts) return b.totalUniqueAccounts - a.totalUniqueAccounts;
+            return a.name.localeCompare(b.name);
+        });
+
+    outreachClubsCache = {
+        timestamp: Date.now(),
+        referenceDate: todayISO,
+        clubs
+    };
+
+    console.log(
+        `✅ [Outreach Clubs API] Built ${clubs.length} clubs from ${candidateList.length} verified club-member accounts.`
+    );
+    return outreachClubsCache;
+}
+
+app.get('/api/outreach/clubs', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const now = Date.now();
+
+        if (
+            !forceRefresh &&
+            outreachClubsCache.timestamp > 0 &&
+            now - outreachClubsCache.timestamp < OUTREACH_CLUBS_CACHE_TTL_MS
+        ) {
+            return res.json({
+                success: true,
+                cached: true,
+                referenceDate: outreachClubsCache.referenceDate,
+                clubs: outreachClubsCache.clubs
+            });
+        }
+
+        if (!outreachClubsBuildInFlight) {
+            outreachClubsBuildInFlight = buildOutreachClubsData(forceRefresh).finally(() => {
+                outreachClubsBuildInFlight = null;
+            });
+        }
+        const result = await outreachClubsBuildInFlight;
+
+        res.json({
+            success: true,
+            cached: false,
+            referenceDate: result.referenceDate,
+            clubs: result.clubs
+        });
+    } catch (err) {
+        console.error('❌ [Outreach Clubs API] GET /api/outreach/clubs error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
