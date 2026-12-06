@@ -30,6 +30,9 @@ const {
     parseBuddyBubbleJson,
     serializeBuddyBubbleJson,
     mergeBuddyIntoPayload,
+    computeCustomBubbleSyncOps,
+    upsertCustomBubbleInPayload,
+    removeCustomBubbleFromPayload,
     parseSecretBubbleJson,
     serializeSecretBubbleJson,
     upsertSecretConnection,
@@ -1895,10 +1898,14 @@ app.get('/api/activities', async (req, res) => {
             'Activity Note': item['Activity Note'] || ''
         }));
 
-        // Always exclude Store Self-Checkout from activities reports
+        // Always exclude Store Self-Checkout and App Feedback from activities reports
         searchResults = searchResults.filter(item => {
             const subj = (item['Activity Subject'] || '').trim().toLowerCase();
-            return !subj.startsWith('store self-checkout') && !subj.includes('store self-checkout');
+            return (
+                !subj.startsWith('store self-checkout') &&
+                !subj.includes('store self-checkout') &&
+                !subj.startsWith('app feedback')
+            );
         });
 
         if (reportType === 'staff-activity') {
@@ -1948,7 +1955,11 @@ function formatDateToMMDDYY(dateStr) {
 const compileEmailHTML = (rawActivities) => {
     const activities = (rawActivities || []).filter(a => {
         const subj = (a['Activity Subject'] || '').trim().toLowerCase();
-        return !subj.startsWith('store self-checkout') && !subj.includes('store self-checkout');
+        return (
+            !subj.startsWith('store self-checkout') &&
+            !subj.includes('store self-checkout') &&
+            !subj.startsWith('app feedback')
+        );
     });
     const total = activities.length;
     const completed = activities.filter(a => a.Status.toLowerCase() === 'completed').length;
@@ -4227,20 +4238,28 @@ app.post('/api/buddy-bubble/:accountId', async (req, res) => {
         const savedParsed = parseBuddyBubbleJson(serialized);
         updateCachedBuddyBubble(accountId, savedParsed);
 
-        // Enforce mutual first-time pairing in Neon One:
-        // Any buddy newly added to User A's Buddy Bubble for the first time (plus any explicit
-        // reciprocalBuddy target) automatically gets User A added into their Neon Buddy Bubble field too.
-        const reciprocalTargets = new Set();
+        // Enforce mutual first-time pairing AND mutual custom bubble syncing in Neon One:
+        // 1) Any buddy newly added to User A's Buddy Bubble for the first time (plus any explicit
+        //    reciprocalBuddy target) automatically gets User A added into their Neon Buddy Bubble field.
+        // 2) Any custom bubble created, edited, updated with members/check-ins, removed, or deleted
+        //    automatically propagates to every affected member's Neon Buddy Bubble field too!
+        const buddyReciprocalTargets = new Set();
         for (const b of savedParsed.buddies || []) {
             const bId = String(b.accountId || '').trim();
             if (bId && !previousBuddyIds.has(bId.toLowerCase())) {
-                reciprocalTargets.add(bId);
+                buddyReciprocalTargets.add(bId);
             }
         }
         if (reciprocalBuddy && reciprocalBuddy.targetAccountId) {
             const explicitTarget = String(reciprocalBuddy.targetAccountId).trim();
-            if (explicitTarget) reciprocalTargets.add(explicitTarget);
+            if (explicitTarget) buddyReciprocalTargets.add(explicitTarget);
         }
+
+        const customBubbleOps = computeCustomBubbleSyncOps(
+            existingParsed.customBubbles,
+            savedParsed.customBubbles,
+            accountId
+        );
 
         const ownerBuddyProfile =
             reciprocalBuddy && reciprocalBuddy.myProfile && typeof reciprocalBuddy.myProfile === 'object'
@@ -4256,12 +4275,58 @@ app.post('/api/buddy-bubble/:accountId', async (req, res) => {
                       addedAt: new Date().toISOString()
                   };
 
-        const syncedTargetIds = [];
-        const targetsList = Array.from(reciprocalTargets).filter(
+        // Helper to resolve lightweight buddy profiles for fellow members of a custom bubble
+        // so when User B opens "Movie Night", they immediately see User A and co-members!
+        const buddyMapById = new Map();
+        for (const b of savedParsed.buddies || []) {
+            if (b && b.accountId) buddyMapById.set(String(b.accountId).trim().toLowerCase(), b);
+        }
+        const resolveMemberBuddyProfile = (memberId) => {
+            const cleanMId = String(memberId || '').trim();
+            if (!cleanMId) return null;
+            if (cleanMId.toLowerCase() === accountId.toLowerCase()) {
+                return ownerBuddyProfile;
+            }
+            const knownBuddy = buddyMapById.get(cleanMId.toLowerCase());
+            if (knownBuddy) {
+                return {
+                    accountId: knownBuddy.accountId,
+                    name: knownBuddy.name,
+                    preferredName: knownBuddy.preferredName,
+                    pronouns: knownBuddy.pronouns,
+                    tapCard: knownBuddy.tapCard,
+                    level: knownBuddy.level,
+                    levelBadge: knownBuddy.levelBadge,
+                    levelTitle: knownBuddy.levelTitle,
+                };
+            }
+            const cachedRec = retentionReportsCache?.recordsById?.get(cleanMId);
+            if (cachedRec) {
+                return {
+                    accountId: cleanMId,
+                    name: cachedRec.name || `Account #${cleanMId}`,
+                    preferredName: cachedRec.preferredName || undefined,
+                };
+            }
+            return {
+                accountId: cleanMId,
+                name: `Account #${cleanMId}`,
+            };
+        };
+
+        // Union all affected real numeric target accounts so each target is fetched & patched ONCE
+        const allTargetIdsSet = new Set();
+        for (const tid of buddyReciprocalTargets) allTargetIdsSet.add(tid);
+        for (const tid of customBubbleOps.keys()) allTargetIdsSet.add(tid);
+
+        const targetsList = Array.from(allTargetIdsSet).filter(
             (tid) =>
                 tid.toLowerCase() !== accountId.toLowerCase() &&
                 /^\d+$/.test(tid) // Only patch real numeric Neon account IDs
         );
+
+        const syncedTargetIds = [];
+        const syncedGroupTargetIds = [];
 
         for (let i = 0; i < targetsList.length; i++) {
             const targetId = targetsList[i];
@@ -4269,11 +4334,49 @@ app.post('/api/buddy-bubble/:accountId', async (req, res) => {
             try {
                 const { customFields: targetFields } = await fetchNeonAccountForBubble(targetId);
                 const targetRaw = extractCustomFieldValue(targetFields, fieldDef.id, fieldDef.name);
-                const mergedTarget = mergeBuddyIntoPayload(targetRaw, ownerBuddyProfile, targetId);
-                const targetSerialized = serializeBuddyBubbleJson(mergedTarget);
+                let nextTargetPayload = parseBuddyBubbleJson(targetRaw);
+
+                // A. Mutual buddy pairing
+                if (buddyReciprocalTargets.has(targetId)) {
+                    nextTargetPayload = mergeBuddyIntoPayload(nextTargetPayload, ownerBuddyProfile, targetId);
+                }
+
+                // B. Mutual custom bubble upserts & removals
+                const groupOps = customBubbleOps.get(targetId);
+                let touchedGroups = false;
+                if (groupOps) {
+                    for (const grp of groupOps.upsertGroups || []) {
+                        const fellowProfiles = (grp.memberAccountIds || [])
+                            .filter((mId) => String(mId).trim().toLowerCase() !== targetId.toLowerCase())
+                            .map((mId) => resolveMemberBuddyProfile(mId))
+                            .filter(Boolean);
+                        // Always make sure actor (ownerBuddyProfile) is included so target sees who added them
+                        if (
+                            !fellowProfiles.some(
+                                (p) => String(p.accountId).trim().toLowerCase() === accountId.toLowerCase()
+                            )
+                        ) {
+                            fellowProfiles.unshift(ownerBuddyProfile);
+                        }
+                        nextTargetPayload = upsertCustomBubbleInPayload(
+                            nextTargetPayload,
+                            grp,
+                            targetId,
+                            fellowProfiles
+                        );
+                        touchedGroups = true;
+                    }
+                    for (const remGroupId of groupOps.removeGroupIds || []) {
+                        nextTargetPayload = removeCustomBubbleFromPayload(nextTargetPayload, remGroupId);
+                        touchedGroups = true;
+                    }
+                }
+
+                const targetSerialized = serializeBuddyBubbleJson(nextTargetPayload);
                 await patchNeonBubbleField(targetId, fieldDef.id, targetSerialized);
                 updateCachedBuddyBubble(targetId, parseBuddyBubbleJson(targetSerialized));
                 syncedTargetIds.push(targetId);
+                if (touchedGroups) syncedGroupTargetIds.push(targetId);
             } catch (recErr) {
                 console.warn(`⚠️ [Buddy Bubble API] Reciprocal sync to #${targetId} failed:`, recErr.message);
             }
@@ -4294,7 +4397,8 @@ app.post('/api/buddy-bubble/:accountId', async (req, res) => {
             buddies: savedParsed.buddies,
             customBubbles: savedParsed.customBubbles,
             reciprocalSynced,
-            reciprocalAccountIds: syncedTargetIds
+            reciprocalAccountIds: syncedTargetIds,
+            customBubbleSyncedAccountIds: syncedGroupTargetIds
         });
     } catch (err) {
         console.error('❌ [Buddy Bubble API] POST error:', err.message);
@@ -4988,6 +5092,490 @@ app.get('/api/outreach/clubs', async (req, res) => {
         });
     } catch (err) {
         console.error('❌ [Outreach Clubs API] GET /api/outreach/clubs error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// App Feedback — Bug Reports & Feature Ideas (Persisted in Neon One Activities)
+// ============================================================================
+const FEEDBACK_META_MARKER = '[SM_FEEDBACK_META]';
+const FEEDBACK_FALLBACK_FILE = path.join(__dirname, 'app_feedback_fallback.json');
+const APP_FEEDBACK_CACHE_TTL_MS = 3 * 60 * 1000;
+
+let appFeedbackCache = {
+    timestamp: 0,
+    items: []
+};
+
+function loadFallbackFeedbackItems() {
+    try {
+        if (fs.existsSync(FEEDBACK_FALLBACK_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(FEEDBACK_FALLBACK_FILE, 'utf8'));
+            if (Array.isArray(parsed)) return parsed;
+        }
+    } catch (_) {}
+    return [];
+}
+
+function saveFallbackFeedbackItems(items) {
+    try {
+        fs.writeFileSync(FEEDBACK_FALLBACK_FILE, JSON.stringify(items, null, 2), 'utf8');
+    } catch (_) {}
+}
+
+function normalizeFeedbackType(raw) {
+    const clean = String(raw || '').trim().toLowerCase();
+    return clean === 'idea' || clean === 'feature' || clean === 'suggestion' ? 'idea' : 'bug';
+}
+
+function normalizeFeedbackStatus(raw) {
+    const clean = String(raw || '').trim().toLowerCase();
+    if (clean === 'in_progress' || clean === 'in progress') return 'in_progress';
+    if (clean === 'resolved' || clean === 'done' || clean === 'completed') return 'resolved';
+    if (clean === 'wont_fix' || clean === "won't fix" || clean === 'deferred' || clean === 'closed') return 'wont_fix';
+    return 'open';
+}
+
+function feedbackStatusToNeonStatusId(status) {
+    const norm = normalizeFeedbackStatus(status);
+    if (norm === 'resolved') return '4'; // Completed
+    if (norm === 'in_progress') return '2'; // In Progress
+    if (norm === 'wont_fix') return '3'; // Deferred
+    return '1'; // Not Started / Open
+}
+
+function buildFeedbackNoteText(meta, description) {
+    const typeLabel = meta.type === 'idea' ? 'Feature Idea' : 'Bug Report';
+    const submitterParts = [];
+    if (meta.submitterName) submitterParts.push(meta.submitterName);
+    if (meta.submitterAccountId) submitterParts.push(`Account #${meta.submitterAccountId}`);
+    if (meta.submitterEmail) submitterParts.push(meta.submitterEmail);
+    const submitterLine = submitterParts.length > 0 ? submitterParts.join(' | ') : 'Anonymous / Guest';
+
+    const lines = [
+        `Type: ${typeLabel}`,
+        `Status: ${meta.status}`,
+        `Submitted By: ${submitterLine}`,
+        ...(meta.pageUrl ? [`Page: ${meta.pageUrl}`] : []),
+        ...(meta.appVersion ? [`App Version: v${meta.appVersion}`] : []),
+        '',
+        'Details:',
+        String(description || '').trim(),
+    ];
+
+    if (meta.devNotes && String(meta.devNotes).trim()) {
+        lines.push('', `Developer Notes: ${String(meta.devNotes).trim()}`);
+    }
+
+    const compactMeta = {
+        v: 1,
+        type: meta.type,
+        status: meta.status,
+        title: meta.title,
+        pageUrl: meta.pageUrl || '',
+        appVersion: meta.appVersion || '',
+        submitterAccountId: meta.submitterAccountId || '',
+        submitterName: meta.submitterName || '',
+        submitterEmail: meta.submitterEmail || '',
+        userAgent: meta.userAgent || '',
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+        devNotes: meta.devNotes || ''
+    };
+
+    lines.push('', `${FEEDBACK_META_MARKER}${JSON.stringify(compactMeta)}`);
+    return lines.join('\n');
+}
+
+function parseFeedbackActivityRow(row) {
+    const id = String(row['Activity ID'] || row.id || '').trim();
+    const subject = String(row['Activity Subject'] || row.subject || '').trim();
+    const rawNote = String(row['Activity Note'] || row.note || '');
+    const neonDate = String(row['Activity Start Date'] || row.activityDates?.startDate || '').trim();
+    const neonStatus = String(row['Activity Status'] || row.status?.name || '').trim();
+    const neonAccountId = String(row['Activity Contact Account ID'] || '').trim();
+    const neonAccountName = String(row['Account Name'] || '').trim();
+
+    let meta = {};
+    let readableBody = rawNote;
+    const markerIdx = rawNote.indexOf(FEEDBACK_META_MARKER);
+    if (markerIdx >= 0) {
+        readableBody = rawNote.slice(0, markerIdx).trim();
+        const jsonStr = rawNote.slice(markerIdx + FEEDBACK_META_MARKER.length).trim();
+        try {
+            const parsed = JSON.parse(jsonStr);
+            if (parsed && typeof parsed === 'object') meta = parsed;
+        } catch (_) {}
+    }
+
+    // Extract the user-entered description from readableBody
+    let description = readableBody;
+    const detailsMatch = readableBody.match(/Details:\s*\n([\s\S]*?)(?:\n\nDeveloper Notes:|$)/i);
+    if (detailsMatch && detailsMatch[1] !== undefined) {
+        description = detailsMatch[1].trim();
+    }
+
+    const inferredType =
+        meta.type ||
+        (subject.toLowerCase().includes('[idea]') ? 'idea' : 'bug');
+
+    const inferredTitle =
+        meta.title ||
+        subject.replace(/^App Feedback\s*(\[(?:Bug|Idea)\])?\s*:\s*/i, '').trim() ||
+        subject ||
+        'Untitled Report';
+
+    const inferredStatus = meta.status
+        ? normalizeFeedbackStatus(meta.status)
+        : normalizeFeedbackStatus(neonStatus);
+
+    return {
+        id,
+        source: 'neon',
+        type: normalizeFeedbackType(inferredType),
+        status: inferredStatus,
+        title: inferredTitle,
+        description,
+        pageUrl: meta.pageUrl || '',
+        appVersion: meta.appVersion || '',
+        submitterAccountId: meta.submitterAccountId || neonAccountId || '',
+        submitterName: meta.submitterName || neonAccountName || 'Guest',
+        submitterEmail: meta.submitterEmail || '',
+        userAgent: meta.userAgent || '',
+        devNotes: meta.devNotes || '',
+        createdAt: meta.createdAt || (neonDate ? `${parseFlexibleDateToISO(neonDate) || neonDate}T12:00:00.000Z` : new Date().toISOString()),
+        updatedAt: meta.updatedAt || meta.createdAt || (neonDate ? `${parseFlexibleDateToISO(neonDate) || neonDate}T12:00:00.000Z` : new Date().toISOString())
+    };
+}
+
+async function resolveFallbackFeedbackAccountId() {
+    // Prefer an existing cached account ID if retention cache is warm
+    if (retentionReportsCache?.recordsById?.size > 0) {
+        const firstKey = retentionReportsCache.recordsById.keys().next().value;
+        if (firstKey && /^\d+$/.test(String(firstKey))) {
+            return String(firstKey);
+        }
+    }
+    try {
+        const rows = await fetchPaginatedNeonSearch(
+            '/accounts/search',
+            [{ field: 'Account ID', operator: 'NOT_BLANK' }],
+            ['Account ID'],
+            { pageSize: 1, maxPages: 1, delayMs: 0 }
+        );
+        const id = String(rows?.[0]?.['Account ID'] || '').trim();
+        if (/^\d+$/.test(id)) return id;
+    } catch (_) {}
+    return null;
+}
+
+async function fetchAllAppFeedback(forceRefresh = false) {
+    const now = Date.now();
+    if (
+        !forceRefresh &&
+        appFeedbackCache.timestamp > 0 &&
+        now - appFeedbackCache.timestamp < APP_FEEDBACK_CACHE_TTL_MS
+    ) {
+        return { items: appFeedbackCache.items, cached: true };
+    }
+
+    const neonItems = [];
+    if (process.env.NEON_ORG_ID && process.env.NEON_API_KEY) {
+        try {
+            const rows = await fetchPaginatedNeonSearch(
+                '/activities/search',
+                [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'App Feedback' }],
+                [
+                    'Activity ID',
+                    'Activity Subject',
+                    'Activity Start Date',
+                    'Activity Status',
+                    'Activity Priority',
+                    'Activity Contact Account ID',
+                    'Account Name',
+                    'Activity Note'
+                ],
+                { pageSize: 100, maxPages: 5, delayMs: 150 }
+            );
+
+            for (const row of rows) {
+                const subj = String(row['Activity Subject'] || '').trim().toLowerCase();
+                if (!subj.startsWith('app feedback')) continue;
+                neonItems.push(parseFeedbackActivityRow(row));
+            }
+        } catch (err) {
+            console.warn('⚠️ [App Feedback API] Neon search failed:', err.message);
+        }
+    }
+
+    const fallbackItems = loadFallbackFeedbackItems();
+    const byId = new Map();
+    for (const item of fallbackItems) {
+        if (item && item.id) byId.set(String(item.id), item);
+    }
+    for (const item of neonItems) {
+        if (item && item.id) byId.set(String(item.id), item);
+    }
+
+    const merged = Array.from(byId.values()).sort((a, b) => {
+        const ta = new Date(a.createdAt || 0).getTime() || 0;
+        const tb = new Date(b.createdAt || 0).getTime() || 0;
+        if (tb !== ta) return tb - ta;
+        return Number(b.id || 0) - Number(a.id || 0);
+    });
+
+    appFeedbackCache = {
+        timestamp: Date.now(),
+        items: merged
+    };
+    return { items: merged, cached: false };
+}
+
+app.get('/api/feedback', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const { items, cached } = await fetchAllAppFeedback(forceRefresh);
+        const openCount = items.filter((i) => i.status === 'open' || i.status === 'in_progress').length;
+        res.json({
+            success: true,
+            cached,
+            totalCount: items.length,
+            openCount,
+            items
+        });
+    } catch (err) {
+        console.error('❌ [App Feedback API] GET /api/feedback error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.post('/api/feedback', async (req, res) => {
+    try {
+        const body = req.body || {};
+        const type = normalizeFeedbackType(body.type);
+        const title = String(body.title || '').trim().slice(0, 120);
+        const description = String(body.description || '').trim().slice(0, 3000);
+
+        if (!title) {
+            return res.status(400).json({ success: false, error: 'Please provide a short title.' });
+        }
+        if (!description) {
+            return res.status(400).json({ success: false, error: 'Please provide details about the issue or idea.' });
+        }
+
+        const nowIso = new Date().toISOString();
+        const todayISO = getLocalDateString();
+        const rawAccId = String(body.submitterAccountId || '').trim();
+        const numericSubmitterId = /^\d+$/.test(rawAccId) ? rawAccId : '';
+
+        const meta = {
+            type,
+            status: 'open',
+            title,
+            pageUrl: String(body.pageUrl || '').trim().slice(0, 300),
+            appVersion: String(body.appVersion || '').trim().slice(0, 40),
+            submitterAccountId: rawAccId.slice(0, 60),
+            submitterName: String(body.submitterName || '').trim().slice(0, 100) || (numericSubmitterId ? `Account #${numericSubmitterId}` : 'Guest'),
+            submitterEmail: String(body.submitterEmail || '').trim().slice(0, 120),
+            userAgent: String(body.userAgent || '').trim().slice(0, 240),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            devNotes: ''
+        };
+
+        const typeTag = type === 'idea' ? 'Idea' : 'Bug';
+        const subject = `App Feedback [${typeTag}]: ${title}`.slice(0, 100);
+        const fullNote = buildFeedbackNoteText(meta, description);
+
+        let createdId = null;
+        let storedInNeon = false;
+
+        if (process.env.NEON_ORG_ID && process.env.NEON_API_KEY) {
+            const apiBase = getNeonApiUrl();
+            const basePayload = {
+                subject,
+                status: { id: '1' }, // Not Started / Open
+                priority: type === 'bug' ? 'High' : 'Normal',
+                activityDates: {
+                    startDate: todayISO,
+                    timeZone: { id: '82' }
+                },
+                note: fullNote
+            };
+            if (numericSubmitterId) {
+                basePayload.clientAccount = [{ accountId: numericSubmitterId }];
+            }
+
+            let actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                method: 'POST',
+                body: JSON.stringify(basePayload)
+            });
+
+            // Retry with fallback account or Completed status if Neon rejects guest activity or status id
+            if (!actRes.ok && actRes.status === 400) {
+                const retryPayload = { ...basePayload };
+                if (!retryPayload.clientAccount) {
+                    const fallbackId = await resolveFallbackFeedbackAccountId();
+                    if (fallbackId) {
+                        retryPayload.clientAccount = [{ accountId: fallbackId }];
+                    }
+                }
+                actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                    method: 'POST',
+                    body: JSON.stringify(retryPayload)
+                });
+                if (!actRes.ok && actRes.status === 400) {
+                    retryPayload.status = { id: '4' };
+                    actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                        method: 'POST',
+                        body: JSON.stringify(retryPayload)
+                    });
+                }
+            }
+
+            if (actRes.ok) {
+                const data = await actRes.json();
+                createdId = String(data.id || '').trim() || null;
+                storedInNeon = Boolean(createdId);
+            } else {
+                const errText = await actRes.text();
+                console.warn(`⚠️ [App Feedback API] Neon POST /activities failed (HTTP ${actRes.status}): ${errText}`);
+            }
+        }
+
+        const item = {
+            id: createdId || `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            source: storedInNeon ? 'neon' : 'local',
+            ...meta,
+            description
+        };
+
+        if (!storedInNeon) {
+            const fallbackItems = loadFallbackFeedbackItems();
+            fallbackItems.unshift(item);
+            saveFallbackFeedbackItems(fallbackItems);
+        }
+
+        // Immediately prepend to cache
+        appFeedbackCache.items = [item, ...appFeedbackCache.items.filter((i) => i.id !== item.id)];
+        if (!appFeedbackCache.timestamp) appFeedbackCache.timestamp = Date.now();
+
+        console.log(`✅ [App Feedback API] Logged ${typeTag} "${title}" (ID: ${item.id}, neon=${storedInNeon})`);
+        res.json({ success: true, storedInNeon, item });
+    } catch (err) {
+        console.error('❌ [App Feedback API] POST /api/feedback error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.patch('/api/feedback/:activityId', async (req, res) => {
+    try {
+        const activityId = String(req.params.activityId || '').trim();
+        if (!activityId) {
+            return res.status(400).json({ success: false, error: 'activityId is required.' });
+        }
+
+        const { status, devNotes } = req.body || {};
+        const nowIso = new Date().toISOString();
+
+        // Handle local-fallback items
+        if (activityId.startsWith('local_')) {
+            const fallbackItems = loadFallbackFeedbackItems();
+            const idx = fallbackItems.findIndex((i) => i.id === activityId);
+            if (idx < 0) {
+                return res.status(404).json({ success: false, error: 'Feedback item not found.' });
+            }
+            const updated = {
+                ...fallbackItems[idx],
+                ...(status !== undefined ? { status: normalizeFeedbackStatus(status) } : {}),
+                ...(devNotes !== undefined ? { devNotes: String(devNotes || '').trim().slice(0, 2000) } : {}),
+                updatedAt: nowIso
+            };
+            fallbackItems[idx] = updated;
+            saveFallbackFeedbackItems(fallbackItems);
+            appFeedbackCache.items = appFeedbackCache.items.map((i) => (i.id === activityId ? updated : i));
+            return res.json({ success: true, item: updated });
+        }
+
+        const apiBase = getNeonApiUrl();
+        const getRes = await neonFetchWithRetry(`${apiBase}/activities/${encodeURIComponent(activityId)}`, {
+            method: 'GET'
+        });
+        if (!getRes.ok) {
+            const errText = await getRes.text();
+            return res.status(getRes.status).json({
+                success: false,
+                error: `Failed to fetch feedback activity #${activityId}: ${errText}`
+            });
+        }
+
+        const existingAct = await getRes.json();
+        const parsedItem = parseFeedbackActivityRow({
+            id: existingAct.id || activityId,
+            subject: existingAct.subject,
+            note: existingAct.note,
+            activityDates: existingAct.activityDates,
+            status: existingAct.status
+        });
+
+        const nextStatus = status !== undefined ? normalizeFeedbackStatus(status) : parsedItem.status;
+        const nextDevNotes =
+            devNotes !== undefined ? String(devNotes || '').trim().slice(0, 2000) : parsedItem.devNotes;
+
+        const nextMeta = {
+            ...parsedItem,
+            status: nextStatus,
+            devNotes: nextDevNotes,
+            updatedAt: nowIso
+        };
+
+        const nextNote = buildFeedbackNoteText(nextMeta, parsedItem.description);
+        const putPayload = {
+            ...existingAct,
+            id: existingAct.id || activityId,
+            status: { id: feedbackStatusToNeonStatusId(nextStatus) },
+            note: nextNote
+        };
+
+        let putRes = await neonFetchWithRetry(`${apiBase}/activities/${encodeURIComponent(activityId)}`, {
+            method: 'PUT',
+            body: JSON.stringify(putPayload)
+        });
+
+        // Fallback if Neon org doesn't accept status id '2' or '3'
+        if (!putRes.ok && putRes.status === 400) {
+            putPayload.status = { id: nextStatus === 'resolved' ? '4' : '1' };
+            putRes = await neonFetchWithRetry(`${apiBase}/activities/${encodeURIComponent(activityId)}`, {
+                method: 'PUT',
+                body: JSON.stringify(putPayload)
+            });
+        }
+
+        if (!putRes.ok) {
+            const errText = await putRes.text();
+            return res.status(putRes.status).json({
+                success: false,
+                error: `Failed to update feedback activity #${activityId}: ${errText}`
+            });
+        }
+
+        const updatedItem = {
+            ...parsedItem,
+            status: nextStatus,
+            devNotes: nextDevNotes,
+            updatedAt: nowIso
+        };
+
+        appFeedbackCache.items = appFeedbackCache.items.map((i) =>
+            String(i.id) === String(activityId) ? updatedItem : i
+        );
+
+        console.log(`✅ [App Feedback API] Updated #${activityId} -> status=${nextStatus}`);
+        res.json({ success: true, item: updatedItem });
+    } catch (err) {
+        console.error('❌ [App Feedback API] PATCH /api/feedback/:activityId error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });

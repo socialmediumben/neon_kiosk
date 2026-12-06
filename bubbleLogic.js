@@ -207,12 +207,15 @@ function mergeBuddyIntoPayload(existingPayload, incomingBuddy, ownerAccountId) {
 
   const nextBuddies = [...base.buddies];
   if (idx >= 0) {
+    const mergedBubbleIds = Array.from(
+      new Set([...(nextBuddies[idx].bubbleIds || []), ...(cleanIncoming.bubbleIds || [])])
+    );
     nextBuddies[idx] = {
       ...nextBuddies[idx],
       ...cleanIncoming,
       // Preserve recipient's own favorite/bubble tags when syncing reciprocal profile updates
       isFavorite: nextBuddies[idx].isFavorite || cleanIncoming.isFavorite || undefined,
-      bubbleIds: nextBuddies[idx].bubbleIds || cleanIncoming.bubbleIds,
+      ...(mergedBubbleIds.length > 0 ? { bubbleIds: mergedBubbleIds } : {}),
       addedAt: nextBuddies[idx].addedAt || cleanIncoming.addedAt || new Date().toISOString(),
     };
   } else {
@@ -227,6 +230,214 @@ function mergeBuddyIntoPayload(existingPayload, incomingBuddy, ownerAccountId) {
     updatedAt: new Date().toISOString(),
     buddies: nextBuddies,
     customBubbles: base.customBubbles,
+  };
+}
+
+function customBubbleSignature(group) {
+  if (!group) return '';
+  const members = Array.isArray(group.memberAccountIds)
+    ? [...group.memberAccountIds].map((id) => String(id).trim().toLowerCase()).sort()
+    : [];
+  const admins = Array.isArray(group.adminAccountIds)
+    ? [...group.adminAccountIds].map((id) => String(id).trim().toLowerCase()).sort()
+    : [];
+  const checkIns = Array.isArray(group.checkIns)
+    ? group.checkIns.map((c) => ({
+        date: c.date,
+        ids: [...(c.checkedInAccountIds || [])].map((x) => String(x).trim().toLowerCase()).sort(),
+        bonus: Boolean(c.fullPartyBonusAwarded),
+      }))
+    : [];
+  return JSON.stringify({
+    name: group.name || '',
+    description: group.description || '',
+    icon: group.icon || '',
+    color: group.color || '',
+    members,
+    admins,
+    buddyBucks: group.buddyBucks || 0,
+    checkIns,
+  });
+}
+
+function isGroupAdmin(group, accountId) {
+  if (!group || !accountId) return false;
+  const target = String(accountId).trim().toLowerCase();
+  if (String(group.creatorAccountId || '').trim().toLowerCase() === target) return true;
+  return Array.isArray(group.adminAccountIds) &&
+    group.adminAccountIds.some((id) => String(id || '').trim().toLowerCase() === target);
+}
+
+/**
+ * Computes reciprocal custom-bubble sync operations across other members when `actorAccountId`
+ * creates, edits, adds/removes members, leaves, or deletes custom bubbles.
+ *
+ * Returns a Map<targetAccountId, { upsertGroups: CustomBubbleGroup[], removeGroupIds: string[] }>.
+ */
+function computeCustomBubbleSyncOps(previousGroups, nextGroups, actorAccountId) {
+  const actorClean = String(actorAccountId || '').trim();
+  const actorLower = actorClean.toLowerCase();
+  const prevMap = new Map();
+  const nextMap = new Map();
+
+  for (const g of Array.isArray(previousGroups) ? previousGroups : []) {
+    const clean = sanitizeCustomBubbleForNeon(g);
+    if (clean) prevMap.set(clean.id, clean);
+  }
+  for (const g of Array.isArray(nextGroups) ? nextGroups : []) {
+    const clean = sanitizeCustomBubbleForNeon(g);
+    if (clean) nextMap.set(clean.id, clean);
+  }
+
+  const opsByTarget = new Map();
+  const ensureTarget = (rawId) => {
+    const cleanId = String(rawId || '').trim();
+    if (!cleanId || cleanId.toLowerCase() === actorLower) return null;
+    if (!opsByTarget.has(cleanId)) {
+      opsByTarget.set(cleanId, { upsertGroups: [], removeGroupIds: [] });
+    }
+    return opsByTarget.get(cleanId);
+  };
+
+  // 1. Created or updated groups
+  for (const [groupId, nextGroup] of nextMap.entries()) {
+    const prevGroup = prevMap.get(groupId);
+    const hasChanged = !prevGroup || customBubbleSignature(prevGroup) !== customBubbleSignature(nextGroup);
+    if (!hasChanged) continue;
+
+    // Ensure actor is represented in memberAccountIds if they created/own it and didn't remove themselves
+    const nextMembers = Array.isArray(nextGroup.memberAccountIds) ? nextGroup.memberAccountIds : [];
+    const nextMemberLowerSet = new Set(nextMembers.map((id) => String(id).trim().toLowerCase()));
+
+    // Upsert this group to every other member currently in the group
+    for (const memberId of nextMembers) {
+      const target = ensureTarget(memberId);
+      if (target) {
+        target.upsertGroups.push(nextGroup);
+      }
+    }
+
+    // If any members were removed from this group, remove the group from their profiles too
+    if (prevGroup && Array.isArray(prevGroup.memberAccountIds)) {
+      for (const oldMemberId of prevGroup.memberAccountIds) {
+        if (!nextMemberLowerSet.has(String(oldMemberId).trim().toLowerCase())) {
+          const target = ensureTarget(oldMemberId);
+          if (target) {
+            target.removeGroupIds.push(groupId);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Deleted or left groups (present in prevMap, absent in nextMap)
+  for (const [groupId, prevGroup] of prevMap.entries()) {
+    if (nextMap.has(groupId)) continue;
+    const prevMembers = Array.isArray(prevGroup.memberAccountIds) ? prevGroup.memberAccountIds : [];
+    if (isGroupAdmin(prevGroup, actorClean)) {
+      // Admin/creator deleted the group -> remove it from all former members
+      for (const memberId of prevMembers) {
+        const target = ensureTarget(memberId);
+        if (target) {
+          target.removeGroupIds.push(groupId);
+        }
+      }
+    } else {
+      // Regular member left the group -> propagate updated member list (without actor) to remaining members
+      const remainingGroup = {
+        ...prevGroup,
+        memberAccountIds: prevMembers.filter((id) => String(id).trim().toLowerCase() !== actorLower),
+        adminAccountIds: (prevGroup.adminAccountIds || []).filter(
+          (id) => String(id).trim().toLowerCase() !== actorLower
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      for (const memberId of remainingGroup.memberAccountIds) {
+        const target = ensureTarget(memberId);
+        if (target) {
+          target.upsertGroups.push(remainingGroup);
+        }
+      }
+    }
+  }
+
+  return opsByTarget;
+}
+
+/**
+ * Upserts a custom bubble into a target member's Neon payload, and optionally ensures
+ * fellow group members (e.g. the adder + co-members) appear in their buddies list tagged with group.id.
+ */
+function upsertCustomBubbleInPayload(existingPayload, incomingGroup, ownerAccountId, fellowBuddyProfiles = []) {
+  let current = parseBuddyBubbleJson(existingPayload);
+  const cleanGroup = sanitizeCustomBubbleForNeon(incomingGroup);
+  if (!cleanGroup) return current;
+
+  const ownerClean = String(ownerAccountId || '').trim();
+  const ownerLower = ownerClean.toLowerCase();
+
+  // Ensure owner is listed in memberAccountIds
+  const hasOwner = cleanGroup.memberAccountIds.some((id) => id.toLowerCase() === ownerLower);
+  const normalizedGroup = hasOwner || !ownerClean
+    ? cleanGroup
+    : { ...cleanGroup, memberAccountIds: [...cleanGroup.memberAccountIds, ownerClean] };
+
+  const nextGroups = [...current.customBubbles];
+  const idx = nextGroups.findIndex((g) => g.id === normalizedGroup.id);
+  if (idx >= 0) {
+    nextGroups[idx] = normalizedGroup;
+  } else {
+    nextGroups.unshift(normalizedGroup);
+  }
+
+  current = {
+    v: 1,
+    updatedAt: new Date().toISOString(),
+    buddies: current.buddies,
+    customBubbles: nextGroups,
+  };
+
+  // Ensure fellow members (e.g. creator/adder + other group members) are in buddies and tagged with this group ID
+  for (const profile of Array.isArray(fellowBuddyProfiles) ? fellowBuddyProfiles : []) {
+    if (!profile || !profile.accountId) continue;
+    const pId = String(profile.accountId).trim();
+    if (!pId || (ownerLower && pId.toLowerCase() === ownerLower)) continue;
+    const taggedProfile = {
+      ...profile,
+      bubbleIds: Array.from(new Set([...(profile.bubbleIds || []), normalizedGroup.id])),
+    };
+    current = mergeBuddyIntoPayload(current, taggedProfile, ownerClean);
+  }
+
+  return current;
+}
+
+/**
+ * Removes a custom bubble from a target member's Neon payload and strips its ID from buddies[].bubbleIds.
+ */
+function removeCustomBubbleFromPayload(existingPayload, groupId) {
+  const base = parseBuddyBubbleJson(existingPayload);
+  const cleanGroupId = String(groupId || '').trim();
+  if (!cleanGroupId) return base;
+
+  const nextGroups = base.customBubbles.filter((g) => g.id !== cleanGroupId);
+  const nextBuddies = base.buddies.map((b) => {
+    if (!Array.isArray(b.bubbleIds) || !b.bubbleIds.includes(cleanGroupId)) return b;
+    const remaining = b.bubbleIds.filter((id) => id !== cleanGroupId);
+    const copy = { ...b };
+    if (remaining.length > 0) {
+      copy.bubbleIds = remaining;
+    } else {
+      delete copy.bubbleIds;
+    }
+    return copy;
+  });
+
+  return {
+    v: 1,
+    updatedAt: new Date().toISOString(),
+    buddies: nextBuddies,
+    customBubbles: nextGroups,
   };
 }
 
@@ -347,6 +558,10 @@ module.exports = {
   parseBuddyBubbleJson,
   serializeBuddyBubbleJson,
   mergeBuddyIntoPayload,
+  customBubbleSignature,
+  computeCustomBubbleSyncOps,
+  upsertCustomBubbleInPayload,
+  removeCustomBubbleFromPayload,
   sanitizeSecretConnection,
   parseSecretBubbleJson,
   serializeSecretBubbleJson,

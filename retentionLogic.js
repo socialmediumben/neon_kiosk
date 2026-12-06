@@ -150,7 +150,11 @@ function classifyCheckInActivity(activity) {
     if (!subjLower && !methodLower) {
         return { isCheckIn: false, kind: null, label: '' };
     }
-    if (subjLower.includes('store self-checkout') || subjLower.startsWith('retention outreach')) {
+    if (
+        subjLower.includes('store self-checkout') ||
+        subjLower.startsWith('retention outreach') ||
+        subjLower.startsWith('app feedback')
+    ) {
         return { isCheckIn: false, kind: null, label: '' };
     }
 
@@ -195,7 +199,8 @@ function isAppGeneratedActivity(activity) {
         subjectRaw.startsWith('volunteer service:') ||
         subjectRaw.startsWith('tool certification approved:') ||
         subjectRaw.startsWith('certification request:') ||
-        subjectRaw.startsWith('buddy bubble')
+        subjectRaw.startsWith('buddy bubble') ||
+        subjectRaw.startsWith('app feedback')
     );
 }
 
