@@ -217,7 +217,8 @@ const DEFAULT_APP_SETTINGS = {
         buddyAvatarFieldId: '',
         buddyBucksFieldId: ''
     },
-    buddyAssets: []
+    buddyAssets: [],
+    buddyLayerOrder: null
 };
 
 const getStoredAppSettings = () => {

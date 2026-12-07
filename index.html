@@ -716,7 +716,9 @@
             indigo: '#6366f1'
         };
 
-        const BUDDY_CATEGORY_LAYER_ORDER = {
+        const DEFAULT_BUDDY_CATEGORY_LAYER_ORDER = {
+            tails: 15,
+            back: 20,
             capes: 20,
             base_body: 30,
             mouth: 40,
@@ -727,7 +729,40 @@
             face_accessory: 80,
             headwear: 90,
             hair: 95,
+            righthand: 100,
             props: 110
+        };
+
+        let BUDDY_CATEGORY_LAYER_ORDER = { ...DEFAULT_BUDDY_CATEGORY_LAYER_ORDER };
+
+        const normalizeBuddyCategory = (category) =>
+            String(category || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+
+        const getBuddyCategoryZIndex = (category, fallback = 50) => {
+            const cat = normalizeBuddyCategory(category);
+            if (cat && BUDDY_CATEGORY_LAYER_ORDER[cat] !== undefined) {
+                const parsed = Number(BUDDY_CATEGORY_LAYER_ORDER[cat]);
+                if (!isNaN(parsed)) return parsed;
+            }
+            return typeof fallback === 'number' && !isNaN(fallback) ? fallback : 50;
+        };
+
+        const applyBuddyLayerOrder = (customOrder) => {
+            if (!customOrder || typeof customOrder !== 'object') return;
+            const merged = { ...DEFAULT_BUDDY_CATEGORY_LAYER_ORDER };
+            Object.entries(customOrder).forEach(([rawCat, zVal]) => {
+                const cat = normalizeBuddyCategory(rawCat);
+                const num = Number(zVal);
+                if (cat && !isNaN(num)) {
+                    merged[cat] = num;
+                }
+            });
+            BUDDY_CATEGORY_LAYER_ORDER = merged;
+            Object.values(buddyDatabase).forEach(item => {
+                if (item && item.category) {
+                    item.zIndex = getBuddyCategoryZIndex(item.category, item.zIndex);
+                }
+            });
         };
 
         let globalLevelTiers = [
@@ -876,11 +911,16 @@
                     updateKioskImpactUI(data.settings.impactSettings);
                     console.log("[Kiosk] Synced impactSettings from app-settings:", data.settings.impactSettings);
                 }
+                if (data && data.settings && data.settings.buddyLayerOrder && typeof data.settings.buddyLayerOrder === 'object') {
+                    applyBuddyLayerOrder(data.settings.buddyLayerOrder);
+                    console.log("[Kiosk] Synced dynamic buddyLayerOrder from app-settings:", BUDDY_CATEGORY_LAYER_ORDER);
+                }
             } catch (e) {
                 console.warn("[Kiosk] Error syncing app-settings:", e);
             }
         }
         loadGlobalAppSettings();
+        setInterval(loadGlobalAppSettings, 60000);
 
         const escapeHtml = (str) => {
             if (!str) return '';
@@ -998,7 +1038,7 @@
                     }
 
                     const resolvedUrl = resolveBuddyAssetUrl(assetUrl);
-                    const zIndex = BUDDY_CATEGORY_LAYER_ORDER[cat] || 50;
+                    const zIndex = getBuddyCategoryZIndex(cat, 50);
                     const id = `sheet_${r}_${name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`;
 
                     buddyDatabase[id] = {
@@ -1035,8 +1075,15 @@
                 name: 'Basic Buddy',
                 category: 'base_body',
                 assetUrl: baseBodyUrl,
-                zIndex: 30
+                zIndex: getBuddyCategoryZIndex('base_body', 30)
             };
+
+            layers.push({
+                ...baseItem,
+                category: baseItem.category || 'base_body',
+                zIndex: getBuddyCategoryZIndex(baseItem.category || 'base_body', 30),
+                isBaseBody: true
+            });
 
             const allItems = Object.values(buddyDatabase);
 
@@ -1048,41 +1095,53 @@
                     item = allItems.find(b => b.id.replace(/^sheet_\d+_/, '').toLowerCase() === slug || b.name.toLowerCase().replace(/[^a-z0-9]/g, '_') === slug);
                 }
                 if (item && item.assetUrl) {
-                    layers.push(item);
+                    layers.push({
+                        ...item,
+                        zIndex: getBuddyCategoryZIndex(item.category || category, item.zIndex)
+                    });
                 } else if (String(itemId).startsWith('http') || String(itemId).startsWith('/')) {
                     layers.push({
                         id: String(itemId),
                         name: category,
                         category: category,
                         assetUrl: resolveBuddyAssetUrl(itemId),
-                        zIndex: BUDDY_CATEGORY_LAYER_ORDER[category] || 50
+                        zIndex: getBuddyCategoryZIndex(category, 50)
                     });
                 }
             });
 
-            layers.sort((a, b) => (a.zIndex || 50) - (b.zIndex || 50));
+            layers.sort((a, b) => (a.zIndex ?? 50) - (b.zIndex ?? 50));
 
-            const accessoriesHtml = layers.map(l => {
+            const levelTier = getMakerLevelFromXp(xp);
+            const rgb = hexToRgbNormalized(baseColorHex);
+            const filterId = 'kiosk-buddy-tint-' + Math.random().toString(36).substring(2, 9);
+
+            const layersHtml = layers.map(l => {
+                const z = typeof l.zIndex === 'number' && !isNaN(l.zIndex) ? l.zIndex : 50;
+                if (l.isBaseBody) {
+                    return `
+                        <div class="profile-buddy-layer buddy-base-layer" style="z-index: ${z}; isolation: isolate;">
+                            <div class="profile-buddy-color-mask" style="background-color: ${baseColorHex}; -webkit-mask: url('${l.assetUrl}') center/contain no-repeat; mask: url('${l.assetUrl}') center/contain no-repeat;"></div>
+                            <img class="profile-buddy-img profile-buddy-base-img" style="filter: url(#${filterId}); mix-blend-mode: multiply;" src="${l.assetUrl}" alt="Buddy Mascot" onerror="this.onerror=null; this.src='https://app.socialmedium.space/buddies/basic_buddy.png';" />
+                        </div>
+                    `;
+                }
                 const isTinted = l.colorPicker || (config.equippedColors && (config.equippedColors[l.category] || config.equippedColors[l.id]));
                 const layerColorHex = (config.equippedColors && (config.equippedColors[l.category] || config.equippedColors[l.id])) || (l.colorPicker ? '#ffffff' : null);
                 if (isTinted && layerColorHex) {
                     return `
-                        <div class="profile-buddy-layer" style="z-index: ${l.zIndex || 50}; isolation: isolate;">
+                        <div class="profile-buddy-layer" style="z-index: ${z}; isolation: isolate;">
                             <div class="profile-buddy-color-mask" style="background-color: ${layerColorHex}; -webkit-mask: url('${l.assetUrl}') center/contain no-repeat; mask: url('${l.assetUrl}') center/contain no-repeat;"></div>
                             <img class="profile-buddy-img" style="mix-blend-mode: multiply;" src="${l.assetUrl}" alt="${escapeHtml(l.name || 'Accessory')}" onerror="this.onerror=null; this.src='https://app.socialmedium.space/${l.assetUrl.replace(/^buddies\//, 'buddies/')}';" />
                         </div>
                     `;
                 }
                 return `
-                    <div class="profile-buddy-layer" style="z-index: ${l.zIndex || 50};">
+                    <div class="profile-buddy-layer" style="z-index: ${z};">
                         <img class="profile-buddy-img" src="${l.assetUrl}" alt="${escapeHtml(l.name || 'Accessory')}" onerror="this.onerror=null; this.src='https://app.socialmedium.space/${l.assetUrl.replace(/^buddies\//, 'buddies/')}';" />
                     </div>
                 `;
             }).join('');
-
-            const levelTier = getMakerLevelFromXp(xp);
-            const rgb = hexToRgbNormalized(baseColorHex);
-            const filterId = 'kiosk-buddy-tint-' + Math.random().toString(36).substring(2, 9);
 
             return `
                 <div class="no-print profile-buddy-showcase">
@@ -1099,11 +1158,7 @@
                     <div class="profile-buddy-stage-wrapper">
                         <div class="profile-buddy-stage">
                             <div class="profile-buddy-shadow"></div>
-                            <div class="profile-buddy-layer buddy-base-layer" style="z-index: ${baseItem.zIndex || 30}; isolation: isolate;">
-                                <div class="profile-buddy-color-mask" style="background-color: ${baseColorHex}; -webkit-mask: url('${baseItem.assetUrl}') center/contain no-repeat; mask: url('${baseItem.assetUrl}') center/contain no-repeat;"></div>
-                                <img class="profile-buddy-img profile-buddy-base-img" style="filter: url(#${filterId}); mix-blend-mode: multiply;" src="${baseItem.assetUrl}" alt="Buddy Mascot" onerror="this.onerror=null; this.src='https://app.socialmedium.space/buddies/basic_buddy.png';" />
-                            </div>
-                            ${accessoriesHtml}
+                            ${layersHtml}
                         </div>
                     </div>
                     <div class="profile-buddy-info">
