@@ -6155,6 +6155,406 @@ app.post('/api/staff/buddy-bucks/reward', async (req, res) => {
 });
 
 // ============================================================================
+// Private SM Stats Community Rankings API (15-Minute Cached, Anonymous Per-User)
+// ============================================================================
+const MEMBER_STATS_RANKINGS_CACHE_TTL_MS = 15 * 60 * 1000;
+const STORE_CAMPAIGN_ID_RANKINGS = '1';
+const VOLUNTEER_HOURS_FIELD_ID_RANKINGS = 125;
+
+let memberStatsRankingsCache = {
+    timestamp: 0,
+    year: 0,
+    referenceDate: '',
+    thisYear: {
+        amountDonated: new Map(),
+        eventsAttended: new Map(),
+        spaceVisits: new Map(),
+        clubCheckInsTotal: new Map(),
+        clubs: new Map() // clubId -> Map<accountId, count>
+    },
+    allTime: {
+        amountDonated: new Map(),
+        eventsAttended: new Map(),
+        spaceVisits: new Map(),
+        clubCheckInsTotal: new Map(),
+        clubs: new Map() // clubId -> Map<accountId, count>
+    },
+    volunteerHours: new Map()
+};
+let memberStatsRankingsBuildInFlight = null;
+
+function isStoreDonationSearchRow(row) {
+    if (!row) return true;
+    const campId = String(row['Campaign ID'] || '').trim();
+    const campName = String(row['Campaign Name'] || '').trim().toLowerCase();
+    const originCategory = String(row['Origin Category'] || '').trim().toLowerCase();
+    const originDetail = String(row['Origin Detail'] || '').trim().toLowerCase();
+
+    const hasSpecificPhilanthropicCampaign = Boolean(
+        campId &&
+        campId !== '1' &&
+        campId !== STORE_CAMPAIGN_ID_RANKINGS &&
+        campName !== 'store' &&
+        !campName.includes('store')
+    );
+
+    return (
+        !hasSpecificPhilanthropicCampaign ||
+        campId === '1' ||
+        campId === STORE_CAMPAIGN_ID_RANKINGS ||
+        campName === 'store' ||
+        campName.includes('store') ||
+        campName.includes('wallet') ||
+        campName.includes('tab') ||
+        originCategory === 'store order form' ||
+        originCategory.includes('store') ||
+        originDetail.includes('store')
+    );
+}
+
+function computeStatRankingBadge(valuesMap, targetAccountId, liveOverrideValue) {
+    const cleanId = String(targetAccountId || '').trim();
+    const cachedVal = valuesMap ? (Number(valuesMap.get(cleanId)) || 0) : 0;
+    const hasOverride =
+        liveOverrideValue !== undefined &&
+        liveOverrideValue !== null &&
+        Number.isFinite(Number(liveOverrideValue));
+    const myVal = hasOverride ? Number(liveOverrideValue) : cachedVal;
+
+    if (myVal <= 0) return null;
+
+    let strictlyGreater = 0;
+    let totalParticipants = 0;
+    let sawSelfInPool = false;
+
+    if (valuesMap) {
+        for (const [accId, rawV] of valuesMap.entries()) {
+            const v = Number(rawV) || 0;
+            if (String(accId) === cleanId) {
+                sawSelfInPool = true;
+                totalParticipants++;
+                continue;
+            }
+            if (v > 0) {
+                totalParticipants++;
+                if (v > myVal) strictlyGreater++;
+            }
+        }
+    }
+
+    if (!sawSelfInPool) {
+        totalParticipants++;
+    }
+
+    // Require at least 4 active participants in a category before awarding a ranking badge
+    if (totalParticipants < 4) return null;
+
+    const rank = 1 + strictlyGreater;
+    const percentile = Math.max(1, Math.min(100, Math.ceil((rank / totalParticipants) * 100)));
+
+    // Top 1-10 (must also be at least in the top half of participants so small pools stay meaningful)
+    if (rank <= 10 && rank <= Math.ceil(totalParticipants * 0.5)) {
+        const tier = rank === 1 ? 'top1' : rank <= 3 ? 'top3' : 'top10';
+        const label = rank === 1 ? '#1' : `Top ${rank}`;
+        return {
+            rank,
+            totalParticipants,
+            percentile,
+            tier,
+            label
+        };
+    }
+
+    // Top 25% or better
+    if (percentile <= 25) {
+        return {
+            rank,
+            totalParticipants,
+            percentile,
+            tier: 'top25pct',
+            label: `Top ${percentile}%`
+        };
+    }
+
+    return null;
+}
+
+async function buildMemberStatsRankingsCache(forceRefresh = false) {
+    const startTime = Date.now();
+    const todayISO = getLocalDateString();
+    const currentYear = parseInt(todayISO.slice(0, 4), 10) || new Date().getFullYear();
+    const yearPrefix = `${currentYear}-`;
+
+    // 1. Reuse in-memory retentionReportsCache for Space Visits, Club Check-Ins & Per-Club counts
+    const retentionFresh =
+        !forceRefresh &&
+        retentionReportsCache.timestamp > 0 &&
+        (Date.now() - retentionReportsCache.timestamp < RETENTION_REPORTS_CACHE_TTL_MS);
+
+    let retentionData;
+    if (retentionFresh) {
+        retentionData = retentionReportsCache;
+    } else {
+        if (!retentionBuildInFlight) {
+            retentionBuildInFlight = buildRetentionReportsCache(false).finally(() => {
+                retentionBuildInFlight = null;
+            });
+        }
+        retentionData = await retentionBuildInFlight;
+    }
+
+    const thisYear = {
+        amountDonated: new Map(),
+        eventsAttended: new Map(),
+        spaceVisits: new Map(),
+        clubCheckInsTotal: new Map(),
+        clubs: new Map()
+    };
+    const allTime = {
+        amountDonated: new Map(),
+        eventsAttended: new Map(),
+        spaceVisits: new Map(),
+        clubCheckInsTotal: new Map(),
+        clubs: new Map()
+    };
+    const volunteerHours = new Map();
+
+    const bumpClubMap = (clubsContainer, clubId, accountId) => {
+        if (!clubsContainer.has(clubId)) {
+            clubsContainer.set(clubId, new Map());
+        }
+        const m = clubsContainer.get(clubId);
+        m.set(accountId, (m.get(accountId) || 0) + 1);
+    };
+
+    for (const [accountId, rec] of retentionData.recordsById.entries()) {
+        const checkIns = Array.isArray(rec.allCheckIns) ? rec.allCheckIns : [];
+        if (checkIns.length === 0) continue;
+
+        const visitDatesAll = new Set();
+        const visitDatesYear = new Set();
+        const clubDateSeenAll = new Set();
+        const clubDateSeenYear = new Set();
+        let clubTotalAll = 0;
+        let clubTotalYear = 0;
+
+        for (const ci of checkIns) {
+            const iso = parseFlexibleDateToISO(ci.date);
+            if (!iso) continue;
+            const inYear = iso.startsWith(yearPrefix);
+
+            visitDatesAll.add(iso);
+            if (inYear) visitDatesYear.add(iso);
+
+            if (ci.type === 'club') {
+                const info = normalizeClubInfo(ci.subject);
+                if (!info) continue;
+                const keyAll = `${info.key}:${iso}`;
+                if (!clubDateSeenAll.has(keyAll)) {
+                    clubDateSeenAll.add(keyAll);
+                    clubTotalAll++;
+                    bumpClubMap(allTime.clubs, info.key, accountId);
+                }
+                if (inYear) {
+                    const keyYear = `${info.key}:${iso}`;
+                    if (!clubDateSeenYear.has(keyYear)) {
+                        clubDateSeenYear.add(keyYear);
+                        clubTotalYear++;
+                        bumpClubMap(thisYear.clubs, info.key, accountId);
+                    }
+                }
+            }
+        }
+
+        if (visitDatesAll.size > 0) allTime.spaceVisits.set(accountId, visitDatesAll.size);
+        if (visitDatesYear.size > 0) thisYear.spaceVisits.set(accountId, visitDatesYear.size);
+        if (clubTotalAll > 0) allTime.clubCheckInsTotal.set(accountId, clubTotalAll);
+        if (clubTotalYear > 0) thisYear.clubCheckInsTotal.set(accountId, clubTotalYear);
+    }
+
+    // 2. Fetch succeeded philanthropic donations across all accounts (excluding Store)
+    try {
+        const donationRows = await fetchPaginatedNeonSearch(
+            '/donations/search',
+            [{ field: 'Donation Status', operator: 'EQUAL', value: 'Succeeded' }],
+            [
+                'Account ID',
+                'Donation Amount',
+                'Donation Date',
+                'Donation Status',
+                'Campaign ID',
+                'Campaign Name',
+                'Origin Category',
+                'Origin Detail'
+            ],
+            { pageSize: 200, maxPages: 25, delayMs: 220 }
+        );
+
+        for (const row of donationRows) {
+            const accId = String(row['Account ID'] || '').trim();
+            if (!accId) continue;
+            if (isStoreDonationSearchRow(row)) continue;
+
+            const amt = parseFloat(String(row['Donation Amount'] || '0').replace(/[^0-9.-]/g, ''));
+            if (!Number.isFinite(amt) || amt <= 0) continue;
+
+            allTime.amountDonated.set(
+                accId,
+                Math.round(((allTime.amountDonated.get(accId) || 0) + amt) * 100) / 100
+            );
+
+            const isoDate = parseFlexibleDateToISO(row['Donation Date']);
+            if (isoDate && isoDate.startsWith(yearPrefix)) {
+                thisYear.amountDonated.set(
+                    accId,
+                    Math.round(((thisYear.amountDonated.get(accId) || 0) + amt) * 100) / 100
+                );
+            }
+        }
+    } catch (err) {
+        console.warn('⚠️ [SM Stats Rankings] Donation distribution fetch warning:', err.message);
+    }
+
+    // 3. Fetch Event Registration Counts & Volunteer Hours (Field 125) across Individual Accounts
+    try {
+        const accountStatRows = await fetchPaginatedNeonSearch(
+            '/accounts/search',
+            [{ field: 'Account Type', operator: 'EQUAL', value: 'Individual' }],
+            [
+                'Account ID',
+                'All Time Event Registration Count',
+                'Current Calendar Year Event Registration Count',
+                VOLUNTEER_HOURS_FIELD_ID_RANKINGS
+            ],
+            { pageSize: 200, maxPages: 25, delayMs: 220 }
+        );
+
+        for (const row of accountStatRows) {
+            const accId = String(row['Account ID'] || '').trim();
+            if (!accId) continue;
+
+            const evAll = parseInt(String(row['All Time Event Registration Count'] || '0'), 10);
+            if (Number.isFinite(evAll) && evAll > 0) {
+                allTime.eventsAttended.set(accId, evAll);
+            }
+
+            const evYear = parseInt(String(row['Current Calendar Year Event Registration Count'] || '0'), 10);
+            if (Number.isFinite(evYear) && evYear > 0) {
+                thisYear.eventsAttended.set(accId, evYear);
+            }
+
+            const rawVol =
+                row['Volunteer Hours'] ??
+                row[String(VOLUNTEER_HOURS_FIELD_ID_RANKINGS)] ??
+                row[VOLUNTEER_HOURS_FIELD_ID_RANKINGS];
+            if (rawVol !== undefined && rawVol !== null && String(rawVol).trim() !== '') {
+                const hrs = parseFloat(String(rawVol).replace(/[^0-9.-]/g, ''));
+                if (Number.isFinite(hrs) && hrs > 0) {
+                    volunteerHours.set(accId, hrs);
+                }
+            }
+        }
+    } catch (err) {
+        console.warn('⚠️ [SM Stats Rankings] Account event/volunteer distribution fetch warning:', err.message);
+    }
+
+    memberStatsRankingsCache = {
+        timestamp: Date.now(),
+        year: currentYear,
+        referenceDate: todayISO,
+        thisYear,
+        allTime,
+        volunteerHours
+    };
+
+    const elapsedMs = Date.now() - startTime;
+    console.log(
+        `✅ [SM Stats Rankings] Built community rankings in ${elapsedMs}ms: ` +
+        `Donors=${allTime.amountDonated.size}, EventGoers=${allTime.eventsAttended.size}, ` +
+        `Visitors=${allTime.spaceVisits.size}, ClubVisitors=${allTime.clubCheckInsTotal.size}, ` +
+        `Volunteers=${volunteerHours.size}`
+    );
+
+    return memberStatsRankingsCache;
+}
+
+async function handleMemberStatsRankingsRequest(req, res) {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const accountId = String(req.params.accountId || '').trim();
+        if (!accountId) {
+            return res.status(400).json({ success: false, error: 'Account ID is required.' });
+        }
+
+        const forceRefresh = req.query.refresh === 'true';
+        const now = Date.now();
+        let cacheData;
+
+        if (
+            !forceRefresh &&
+            memberStatsRankingsCache.timestamp > 0 &&
+            now - memberStatsRankingsCache.timestamp < MEMBER_STATS_RANKINGS_CACHE_TTL_MS
+        ) {
+            cacheData = memberStatsRankingsCache;
+        } else {
+            if (!memberStatsRankingsBuildInFlight) {
+                memberStatsRankingsBuildInFlight = buildMemberStatsRankingsCache(forceRefresh).finally(() => {
+                    memberStatsRankingsBuildInFlight = null;
+                });
+            }
+            cacheData = await memberStatsRankingsBuildInFlight;
+        }
+
+        const overrides = (req.body && typeof req.body === 'object') ? req.body : {};
+
+        const buildPeriodRankings = (periodCache, periodOverrides) => {
+            const ov = (periodOverrides && typeof periodOverrides === 'object') ? periodOverrides : {};
+            const clubOverrides = (ov.clubs && typeof ov.clubs === 'object') ? ov.clubs : {};
+
+            const clubsRankings = {};
+            const allClubIds = new Set([
+                ...Array.from(periodCache.clubs.keys()),
+                ...Object.keys(clubOverrides)
+            ]);
+
+            for (const clubId of allClubIds) {
+                const clubMap = periodCache.clubs.get(clubId);
+                const ovCount = clubOverrides[clubId];
+                if (!clubMap && !(Number(ovCount) > 0)) continue;
+                const badge = computeStatRankingBadge(clubMap, accountId, ovCount);
+                if (badge) {
+                    clubsRankings[clubId] = badge;
+                }
+            }
+
+            return {
+                amountDonated: computeStatRankingBadge(periodCache.amountDonated, accountId, ov.amountDonated),
+                eventsAttended: computeStatRankingBadge(periodCache.eventsAttended, accountId, ov.eventsAttended),
+                spaceVisits: computeStatRankingBadge(periodCache.spaceVisits, accountId, ov.spaceVisits),
+                clubCheckInsTotal: computeStatRankingBadge(periodCache.clubCheckInsTotal, accountId, ov.clubCheckInsTotal),
+                clubs: clubsRankings
+            };
+        };
+
+        res.json({
+            success: true,
+            accountId,
+            year: cacheData.year,
+            referenceDate: cacheData.referenceDate,
+            thisYear: buildPeriodRankings(cacheData.thisYear, overrides.thisYear),
+            allTime: buildPeriodRankings(cacheData.allTime, overrides.allTime),
+            volunteerHours: computeStatRankingBadge(cacheData.volunteerHours, accountId, overrides.volunteerHours)
+        });
+    } catch (err) {
+        console.error('❌ [SM Stats Rankings] Error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+}
+
+app.get('/api/member-stats/rankings/:accountId', handleMemberStatsRankingsRequest);
+app.post('/api/member-stats/rankings/:accountId', handleMemberStatsRankingsRequest);
+
+// ============================================================================
 // Full API Proxy for direct account lookups, check-in activities, and custom fields
 // ============================================================================
 const SANDBOX_MEMBER_RECORD = {
