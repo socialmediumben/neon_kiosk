@@ -6179,6 +6179,7 @@ let memberStatsRankingsCache = {
         clubCheckInsTotal: new Map(),
         clubs: new Map() // clubId -> Map<accountId, count>
     },
+    clubDisplayNames: new Map(), // clubId -> displayName
     volunteerHours: new Map()
 };
 let memberStatsRankingsBuildInFlight = null;
@@ -6317,11 +6318,15 @@ async function buildMemberStatsRankingsCache(forceRefresh = false) {
         clubCheckInsTotal: new Map(),
         clubs: new Map()
     };
+    const clubDisplayNames = new Map();
     const volunteerHours = new Map();
 
-    const bumpClubMap = (clubsContainer, clubId, accountId) => {
+    const bumpClubMap = (clubsContainer, clubId, displayName, accountId) => {
         if (!clubsContainer.has(clubId)) {
             clubsContainer.set(clubId, new Map());
+        }
+        if (displayName && !clubDisplayNames.has(clubId)) {
+            clubDisplayNames.set(clubId, displayName);
         }
         const m = clubsContainer.get(clubId);
         m.set(accountId, (m.get(accountId) || 0) + 1);
@@ -6353,14 +6358,14 @@ async function buildMemberStatsRankingsCache(forceRefresh = false) {
                 if (!clubDateSeenAll.has(keyAll)) {
                     clubDateSeenAll.add(keyAll);
                     clubTotalAll++;
-                    bumpClubMap(allTime.clubs, info.key, accountId);
+                    bumpClubMap(allTime.clubs, info.key, info.displayName, accountId);
                 }
                 if (inYear) {
                     const keyYear = `${info.key}:${iso}`;
                     if (!clubDateSeenYear.has(keyYear)) {
                         clubDateSeenYear.add(keyYear);
                         clubTotalYear++;
-                        bumpClubMap(thisYear.clubs, info.key, accountId);
+                        bumpClubMap(thisYear.clubs, info.key, info.displayName, accountId);
                     }
                 }
             }
@@ -6464,6 +6469,7 @@ async function buildMemberStatsRankingsCache(forceRefresh = false) {
         referenceDate: todayISO,
         thisYear,
         allTime,
+        clubDisplayNames,
         volunteerHours
     };
 
@@ -6553,6 +6559,132 @@ async function handleMemberStatsRankingsRequest(req, res) {
 
 app.get('/api/member-stats/rankings/:accountId', handleMemberStatsRankingsRequest);
 app.post('/api/member-stats/rankings/:accountId', handleMemberStatsRankingsRequest);
+
+// Staff-Only Top 10 Leaderboard across all SM Stats categories
+function buildTopEntriesFromMap(valuesMap, recordsById, limit = 10) {
+    if (!valuesMap || valuesMap.size === 0) {
+        return { totalParticipants: 0, entries: [] };
+    }
+
+    const positive = [];
+    for (const [accId, rawVal] of valuesMap.entries()) {
+        const value = Number(rawVal) || 0;
+        if (value <= 0) continue;
+        const rec = recordsById?.get(String(accId));
+        const name = rec?.name || `Account #${accId}`;
+        positive.push({
+            accountId: String(accId),
+            name,
+            membershipStatus: rec?.membershipStatus || '',
+            tapCard: rec?.tapCard || '',
+            value
+        });
+    }
+
+    positive.sort((a, b) => {
+        if (b.value !== a.value) return b.value - a.value;
+        return a.name.localeCompare(b.name);
+    });
+
+    const totalParticipants = positive.length;
+    const entries = [];
+    let prevVal = null;
+    let currentRank = 0;
+
+    for (let i = 0; i < positive.length; i++) {
+        const item = positive[i];
+        if (prevVal === null || item.value < prevVal) {
+            currentRank = i + 1;
+            prevVal = item.value;
+        }
+        // Keep strictly top `limit` ranks (include exact ties at #10 up to limit + 5)
+        if (currentRank > limit || entries.length >= limit + 5) break;
+        entries.push({
+            rank: currentRank,
+            accountId: item.accountId,
+            name: item.name,
+            membershipStatus: item.membershipStatus,
+            tapCard: item.tapCard,
+            value: item.value
+        });
+    }
+
+    return { totalParticipants, entries };
+}
+
+app.get('/api/staff/member-stats/leaderboard', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const parsedLimit = parseInt(String(req.query.limit || '10'), 10);
+        const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(25, parsedLimit)) : 10;
+
+        const now = Date.now();
+        let cacheData;
+        if (
+            !forceRefresh &&
+            memberStatsRankingsCache.timestamp > 0 &&
+            now - memberStatsRankingsCache.timestamp < MEMBER_STATS_RANKINGS_CACHE_TTL_MS
+        ) {
+            cacheData = memberStatsRankingsCache;
+        } else {
+            if (!memberStatsRankingsBuildInFlight) {
+                memberStatsRankingsBuildInFlight = buildMemberStatsRankingsCache(forceRefresh).finally(() => {
+                    memberStatsRankingsBuildInFlight = null;
+                });
+            }
+            cacheData = await memberStatsRankingsBuildInFlight;
+        }
+
+        const recordsById = retentionReportsCache.recordsById;
+        const displayNames = cacheData.clubDisplayNames || new Map();
+
+        const buildPeriodLeaderboard = (periodCache) => {
+            const clubs = [];
+            for (const [clubId, clubMap] of periodCache.clubs.entries()) {
+                const top = buildTopEntriesFromMap(clubMap, recordsById, limit);
+                if (top.entries.length === 0) continue;
+                const fallbackName = clubId
+                    .split(' ')
+                    .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+                    .join(' ');
+                clubs.push({
+                    clubId,
+                    clubName: displayNames.get(clubId) || fallbackName,
+                    totalParticipants: top.totalParticipants,
+                    entries: top.entries
+                });
+            }
+            clubs.sort((a, b) => {
+                if (b.totalParticipants !== a.totalParticipants) {
+                    return b.totalParticipants - a.totalParticipants;
+                }
+                return a.clubName.localeCompare(b.clubName);
+            });
+
+            return {
+                amountDonated: buildTopEntriesFromMap(periodCache.amountDonated, recordsById, limit),
+                eventsAttended: buildTopEntriesFromMap(periodCache.eventsAttended, recordsById, limit),
+                spaceVisits: buildTopEntriesFromMap(periodCache.spaceVisits, recordsById, limit),
+                clubCheckInsTotal: buildTopEntriesFromMap(periodCache.clubCheckInsTotal, recordsById, limit),
+                clubs
+            };
+        };
+
+        res.json({
+            success: true,
+            generatedAt: new Date(cacheData.timestamp || Date.now()).toISOString(),
+            year: cacheData.year,
+            referenceDate: cacheData.referenceDate,
+            thisYear: buildPeriodLeaderboard(cacheData.thisYear),
+            allTime: buildPeriodLeaderboard(cacheData.allTime),
+            volunteerHours: buildTopEntriesFromMap(cacheData.volunteerHours, recordsById, limit)
+        });
+    } catch (err) {
+        console.error('❌ [SM Stats Leaderboard] Error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
 
 // ============================================================================
 // Full API Proxy for direct account lookups, check-in activities, and custom fields
