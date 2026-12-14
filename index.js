@@ -1899,13 +1899,14 @@ app.get('/api/activities', async (req, res) => {
             'Activity Note': item['Activity Note'] || ''
         }));
 
-        // Always exclude Store Self-Checkout and App Feedback from activities reports
+        // Always exclude Store Self-Checkout, App Feedback, and Funnel Stage Change audit logs from activities reports
         searchResults = searchResults.filter(item => {
             const subj = (item['Activity Subject'] || '').trim().toLowerCase();
             return (
                 !subj.startsWith('store self-checkout') &&
                 !subj.includes('store self-checkout') &&
-                !subj.startsWith('app feedback')
+                !subj.startsWith('app feedback') &&
+                !subj.startsWith('funnel stage change')
             );
         });
 
@@ -1959,7 +1960,8 @@ const compileEmailHTML = (rawActivities) => {
         return (
             !subj.startsWith('store self-checkout') &&
             !subj.includes('store self-checkout') &&
-            !subj.startsWith('app feedback')
+            !subj.startsWith('app feedback') &&
+            !subj.startsWith('funnel stage change')
         );
     });
     const total = activities.length;
@@ -3045,6 +3047,11 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         `ATBNTY=${summary.counts.atbnty}, Snoozed=${summary.counts.snoozed}, Nope=${summary.counts.nope}, Active=${summary.counts.active}`
     );
 
+    // Non-blocking: reconcile Funnel Stage snapshot to log any direct-in-Neon CRM edits
+    reconcileFunnelStageSnapshot(recordsById, todayISO).catch((err) => {
+        console.warn('⚠️ [Highlights API] Funnel stage snapshot diff error:', err.message);
+    });
+
     return retentionReportsCache;
 }
 
@@ -3473,6 +3480,7 @@ app.post('/api/retention-reports/update', async (req, res) => {
         let updatedParticipant = null;
         let updatedSummary = retentionReportsCache.summary;
         const cachedRec = retentionReportsCache.recordsById.get(cleanAccountId);
+        const prevFunnelStage = cachedRec ? (cachedRec.funnelStage || '') : undefined;
         if (cachedRec) {
             if (updatedFields.verified !== undefined) {
                 cachedRec.verified = updatedFields.verified;
@@ -3512,6 +3520,24 @@ app.post('/api/retention-reports/update', async (req, res) => {
             updatedSummary = summarizeRetentionRecords(retentionReportsCache.recordsById);
             retentionReportsCache.summary = updatedSummary;
             updatedParticipant = toClientParticipant(cachedRec);
+        }
+
+        if (
+            updatedFields.funnelStage !== undefined &&
+            prevFunnelStage !== undefined &&
+            updatedFields.funnelStage !== prevFunnelStage
+        ) {
+            logFunnelStageChangeActivity({
+                accountId: cleanAccountId,
+                memberName: cachedRec?.name || '',
+                fromStage: prevFunnelStage,
+                toStage: updatedFields.funnelStage,
+                staffName: String(staffName || '').trim(),
+                staffUserId: staffUserId ? String(staffUserId).trim() : '',
+                source: String(reportSource || 'Staff Portal').trim()
+            }).catch((err) => {
+                console.warn(`⚠️ [Highlights API] Failed logging funnel change for #${cleanAccountId}:`, err.message);
+            });
         }
 
         console.log(
@@ -3837,11 +3863,27 @@ app.post('/api/retention-reports/bulk-update', async (req, res) => {
             }
 
             if (cachedRec) {
+                const prevBulkFunnel = cachedRec.funnelStage || '';
                 if (updatedFields.verified !== undefined) {
                     cachedRec.verified = updatedFields.verified;
                     cachedRec.verifiedRaw = updatedFields.verifiedRaw;
                 }
-                if (updatedFields.funnelStage !== undefined) cachedRec.funnelStage = updatedFields.funnelStage;
+                if (updatedFields.funnelStage !== undefined) {
+                    cachedRec.funnelStage = updatedFields.funnelStage;
+                    if (updatedFields.funnelStage !== prevBulkFunnel) {
+                        logFunnelStageChangeActivity({
+                            accountId: cleanId,
+                            memberName: cachedRec.name || '',
+                            fromStage: prevBulkFunnel,
+                            toStage: updatedFields.funnelStage,
+                            staffName: String(staffName || '').trim(),
+                            staffUserId: staffUserId ? String(staffUserId).trim() : '',
+                            source: 'Bulk Edit'
+                        }).catch((err) => {
+                            console.warn(`⚠️ [Highlights API] Failed logging bulk funnel change for #${cleanId}:`, err.message);
+                        });
+                    }
+                }
                 if (updatedFields.minor !== undefined) cachedRec.minor = updatedFields.minor;
                 if (updatedFields.leadStatus !== undefined) cachedRec.leadStatus = updatedFields.leadStatus;
                 if (updatedFields.outreachCooldownUntil !== undefined) {
@@ -5925,6 +5967,20 @@ app.post('/api/staff/accounts/create', async (req, res) => {
             updatedSummary = retentionReportsCache.summary;
         }
 
+        if (normFunnel) {
+            logFunnelStageChangeActivity({
+                accountId: createdAccountId,
+                memberName: displayName,
+                fromStage: '',
+                toStage: normFunnel,
+                staffName: cleanStaffName,
+                staffUserId: cleanStaffUserId,
+                source: 'New Participant Intake'
+            }).catch((err) => {
+                console.warn(`⚠️ [Highlights API] Failed logging intake funnel stage for #${createdAccountId}:`, err.message);
+            });
+        }
+
         console.log(
             `✅ [Staff Accounts API] Created Neon account #${createdAccountId} (${displayName})` +
             `${activityId ? ` + Activity #${activityId}` : ''}`
@@ -6682,6 +6738,780 @@ app.get('/api/staff/member-stats/leaderboard', async (req, res) => {
         });
     } catch (err) {
         console.error('❌ [SM Stats Leaderboard] Error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// Staff Operations "Highlights" API
+// (1) Membership Changes, (2) Funnel Stage Changes, (3) Failed Transactions
+// ============================================================================
+const STAFF_HIGHLIGHTS_CACHE_TTL_MS = 5 * 60 * 1000;
+const FUNNEL_SNAPSHOT_FILE = path.join(__dirname, 'funnel_stage_snapshot.json');
+
+let staffHighlightsCache = {
+    timestamp: 0,
+    data: null
+};
+let staffHighlightsBuildInFlight = null;
+let funnelStageSnapshotCache = null;
+
+function loadFunnelStageSnapshot() {
+    if (funnelStageSnapshotCache) return funnelStageSnapshotCache;
+    try {
+        if (fs.existsSync(FUNNEL_SNAPSHOT_FILE)) {
+            const raw = fs.readFileSync(FUNNEL_SNAPSHOT_FILE, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                funnelStageSnapshotCache = parsed;
+                return funnelStageSnapshotCache;
+            }
+        }
+    } catch (err) {
+        console.warn('⚠️ [Highlights API] Could not read funnel_stage_snapshot.json:', err.message);
+    }
+    return null;
+}
+
+function saveFunnelStageSnapshot(snapshotMap) {
+    funnelStageSnapshotCache = snapshotMap;
+    try {
+        fs.writeFileSync(FUNNEL_SNAPSHOT_FILE, JSON.stringify(snapshotMap), 'utf8');
+    } catch (err) {
+        console.warn('⚠️ [Highlights API] Could not write funnel_stage_snapshot.json:', err.message);
+    }
+}
+
+async function logFunnelStageChangeActivity({
+    accountId,
+    memberName = '',
+    fromStage = '',
+    toStage = '',
+    staffName = '',
+    staffUserId = '',
+    source = 'Staff Portal'
+}) {
+    const cleanId = String(accountId || '').trim();
+    if (!cleanId) return null;
+
+    const fromNorm = normalizeFunnelStage(fromStage);
+    const toNorm = normalizeFunnelStage(toStage);
+    if (fromNorm === toNorm) return null;
+
+    // Immediately update snapshot so subsequent retention cache builds do not double-log
+    const snap = loadFunnelStageSnapshot();
+    if (snap) {
+        snap[cleanId] = toNorm;
+        saveFunnelStageSnapshot(snap);
+    }
+
+    const fromLabel = fromNorm || 'Untagged';
+    const toLabel = toNorm || 'Untagged';
+    const todayISO = getLocalDateString();
+    const apiBase = (process.env.NEON_API_URL || 'https://api.neoncrm.com/v2').replace(/\/$/, '');
+
+    const subject = `Funnel Stage Change: ${fromLabel} -> ${toLabel}`.slice(0, 100);
+    const noteLines = [
+        `From: ${fromLabel}`,
+        `To: ${toLabel}`,
+        `Changed By: ${staffName || 'Staff'}`,
+        `Source: ${source || 'Staff Portal'}`
+    ];
+    if (memberName) noteLines.push(`Account: ${memberName} (#${cleanId})`);
+
+    const payload = {
+        subject,
+        status: { id: '4' }, // Completed
+        priority: 'Normal',
+        activityDates: {
+            startDate: todayISO,
+            timeZone: { id: '82' }
+        },
+        clientAccount: [{ accountId: cleanId }],
+        note: noteLines.join('\n')
+    };
+    if (staffUserId && /^\d+$/.test(String(staffUserId).trim())) {
+        payload.systemUserId = [String(staffUserId).trim()];
+    }
+
+    const res = await neonFetchWithRetry(`${apiBase}/activities`, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+    });
+
+    if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        console.warn(`⚠️ [Highlights API] Neon POST /activities (Funnel Stage Change) failed HTTP ${res.status}: ${errText}`);
+        return null;
+    }
+
+    // Invalidate highlights cache so staff see the new change immediately
+    staffHighlightsCache.timestamp = 0;
+    const data = await res.json().catch(() => ({}));
+    console.log(`✨ [Highlights API] Logged Funnel Stage Change for #${cleanId}: ${fromLabel} -> ${toLabel} (Activity #${data.id || 'n/a'})`);
+    return data.id ? String(data.id) : null;
+}
+
+async function reconcileFunnelStageSnapshot(recordsById, todayISO) {
+    if (!recordsById || recordsById.size === 0) return;
+
+    const currentMap = {};
+    for (const [accId, rec] of recordsById.entries()) {
+        currentMap[String(accId)] = normalizeFunnelStage(rec.funnelStage || '');
+    }
+
+    const previousMap = loadFunnelStageSnapshot();
+    if (!previousMap) {
+        saveFunnelStageSnapshot(currentMap);
+        return;
+    }
+
+    const diffs = [];
+    for (const [accId, nextStage] of Object.entries(currentMap)) {
+        if (!Object.prototype.hasOwnProperty.call(previousMap, accId)) {
+            if (nextStage) {
+                const rec = recordsById.get(accId);
+                diffs.push({ accountId: accId, memberName: rec?.name || '', fromStage: '', toStage: nextStage });
+            }
+            continue;
+        }
+        const prevStage = previousMap[accId] || '';
+        if (prevStage !== nextStage) {
+            const rec = recordsById.get(accId);
+            diffs.push({ accountId: accId, memberName: rec?.name || '', fromStage: prevStage, toStage: nextStage });
+        }
+    }
+
+    saveFunnelStageSnapshot(currentMap);
+
+    if (diffs.length === 0) return;
+    const toLog = diffs.slice(0, 25);
+    for (let i = 0; i < toLog.length; i++) {
+        if (i > 0) await sleep(180);
+        await logFunnelStageChangeActivity({
+            ...toLog[i],
+            staffName: 'Neon One CRM',
+            source: 'Neon One CRM Sync'
+        });
+    }
+    console.log(`✨ [Highlights API] Reconciled ${toLog.length}/${diffs.length} direct Neon One Funnel Stage changes (${todayISO}).`);
+}
+
+function classifyMembershipTier(levelName) {
+    const lower = String(levelName || '').trim().toLowerCase();
+    if (!lower) return 'unknown';
+    if (lower.includes('locker')) return 'addon';
+    if (lower.includes('club')) return 'club';
+    return 'full';
+}
+
+function classifyTransactionCategory(row) {
+    const memTotal = parseFloat(row['Membership Total']) || 0;
+    const prodTotal = parseFloat(row['Product Purchase Total']) || 0;
+    const eventTotal = parseFloat(row['Event Registration Total']) || 0;
+    const donTotal = parseFloat(row['Donation Total']) || 0;
+    const originCat = String(row['Transaction Origin Category'] || '').toLowerCase();
+    const itemDesc = String(row['Transaction Item Description'] || '').toLowerCase();
+
+    if (row['Membership Enrollment ID'] || row['Membership Level'] || memTotal > 0 || originCat.includes('membership')) {
+        return 'membership';
+    }
+    if (prodTotal > 0 || originCat.includes('store') || itemDesc.includes('optional donation') || itemDesc.includes('store')) {
+        return 'store';
+    }
+    if (row['Event Registration ID'] || row['Event Name'] || eventTotal > 0 || originCat.includes('event')) {
+        return 'event';
+    }
+    if (row['Donation ID'] || donTotal > 0 || originCat.includes('donation')) {
+        return 'donation';
+    }
+    return 'other';
+}
+
+function parseFunnelStageChangeFromActivity(act) {
+    const subject = String(act['Activity Subject'] || '').trim();
+    const note = String(act['Activity Note'] || '').trim();
+    const dateISO = parseFlexibleDateToISO(act['Activity Start Date'] || act['Activity Date']);
+    if (!dateISO) return null;
+
+    const accountId = String(act['Activity Contact Account ID'] || '').trim();
+    const memberName = String(act['Account Name'] || '').trim();
+    const staffRaw = String(act['Activity System User'] || '').trim();
+
+    const directMatch = subject.match(/^Funnel Stage Change:\s*(.+?)\s*(?:->|→)\s*(.+)$/i);
+    if (directMatch) {
+        const fromRaw = directMatch[1].trim();
+        const toRaw = directMatch[2].trim();
+        const fromStage = fromRaw.toLowerCase() === 'untagged' ? '' : (normalizeFunnelStage(fromRaw) || fromRaw);
+        const toStage = toRaw.toLowerCase() === 'untagged' ? '' : (normalizeFunnelStage(toRaw) || toRaw);
+
+        const changedByMatch = note.match(/Changed By:\s*(.+)/i);
+        const sourceMatch = note.match(/Source:\s*(.+)/i);
+        return {
+            id: `funnel-${act['Activity ID'] || `${accountId}-${dateISO}-${toStage}`}`,
+            activityId: String(act['Activity ID'] || ''),
+            accountId,
+            memberName,
+            date: dateISO,
+            dateFormatted: formatISOToMMDDYY(dateISO),
+            fromStage,
+            toStage,
+            fromLabel: fromStage || 'Untagged',
+            toLabel: toStage || 'Untagged',
+            changedBy: (changedByMatch ? changedByMatch[1].trim() : '') || staffRaw || 'Staff',
+            source: (sourceMatch ? sourceMatch[1].trim() : '') || 'Staff Portal',
+            note
+        };
+    }
+
+    if (/^retention outreach:/i.test(subject) && /\(marked nope\)/i.test(subject)) {
+        return {
+            id: `funnel-legacy-${act['Activity ID'] || `${accountId}-${dateISO}-nope`}`,
+            activityId: String(act['Activity ID'] || ''),
+            accountId,
+            memberName,
+            date: dateISO,
+            dateFormatted: formatISOToMMDDYY(dateISO),
+            fromStage: '',
+            toStage: 'Nope',
+            fromLabel: 'Previous Stage',
+            toLabel: 'Nope',
+            changedBy: staffRaw || 'Staff',
+            source: 'Retention Outreach (Legacy)',
+            note
+        };
+    }
+
+    return null;
+}
+
+async function buildStaffHighlightsCache(forceRefresh = false) {
+    const startTime = Date.now();
+    const todayISO = getLocalDateString();
+
+    const retentionFresh =
+        !forceRefresh &&
+        retentionReportsCache.timestamp > 0 &&
+        Date.now() - retentionReportsCache.timestamp < RETENTION_REPORTS_CACHE_TTL_MS;
+
+    let retentionData;
+    if (retentionFresh) {
+        retentionData = retentionReportsCache;
+    } else {
+        if (!retentionBuildInFlight) {
+            retentionBuildInFlight = buildRetentionReportsCache(false).finally(() => {
+                retentionBuildInFlight = null;
+            });
+        }
+        retentionData = await retentionBuildInFlight;
+    }
+
+    const recordsById = retentionData.recordsById || new Map();
+
+    const membershipOrderFields = [
+        'Account ID',
+        'Full Name (F)',
+        'Email 1',
+        'Phone 1 Full Number (F)',
+        'Account Current Membership Status',
+        'Membership Enrollment ID',
+        'Membership Level',
+        'Membership Term',
+        'Membership Start Date',
+        'Membership Expiration Date',
+        'Membership Enrollment Date',
+        'Membership Total',
+        'Sub-total Amount',
+        'Transaction Date',
+        'Transaction Status',
+        'Transaction Item Description',
+        'Transaction Origin Category',
+        'Transaction Origin Detail'
+    ];
+
+    const failedTxFields = [
+        'Account ID',
+        'Full Name (F)',
+        'Email 1',
+        'Phone 1 Full Number (F)',
+        'Account Current Membership Status',
+        'Transaction Date',
+        'Transaction Status',
+        'Sub-total Amount',
+        'Total Item Cost',
+        'Total Amount Paid',
+        'Membership Total',
+        'Donation Total',
+        'Event Registration Total',
+        'Product Purchase Total',
+        'Fee Total Amount',
+        'Tender Type',
+        'Transaction Item Description',
+        'Transaction Origin Category',
+        'Transaction Origin Detail',
+        'Payment Note',
+        'Membership Enrollment ID',
+        'Membership Level',
+        'Donation ID',
+        'Donation Campaign Name',
+        'Event Registration ID',
+        'Event Name',
+        'Product Name',
+        'Credit Card Type',
+        'Credit Card Last 4 Digits',
+        'Credit Card Expiration Date'
+    ];
+
+    const activityFields = [
+        'Activity ID',
+        'Activity Subject',
+        'Activity Start Date',
+        'Activity Status',
+        'Activity Contact Account ID',
+        'Account Name',
+        'Activity System User',
+        'Activity Note'
+    ];
+
+    const [
+        membershipOrderRows,
+        failedOrderRows,
+        funnelChangeActivities,
+        legacyMarkedNopeActivities
+    ] = await Promise.all([
+        fetchPaginatedNeonSearch(
+            '/orders/search',
+            [{ field: 'Membership Level', operator: 'NOT_BLANK' }],
+            membershipOrderFields,
+            { pageSize: 200, maxPages: 15, delayMs: 160 }
+        ),
+        fetchPaginatedNeonSearch(
+            '/orders/search',
+            [{ field: 'Transaction Status', operator: 'EQUAL', value: 'FAILED' }],
+            failedTxFields,
+            { pageSize: 200, maxPages: 10, delayMs: 160 }
+        ),
+        fetchPaginatedNeonSearch(
+            '/activities/search',
+            [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'Funnel Stage Change' }],
+            activityFields,
+            { pageSize: 200, maxPages: 10, delayMs: 160 }
+        ).catch(() => []),
+        fetchPaginatedNeonSearch(
+            '/activities/search',
+            [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'Marked Nope' }],
+            activityFields,
+            { pageSize: 200, maxPages: 5, delayMs: 160 }
+        ).catch(() => [])
+    ]);
+
+    const enrollmentsByAccount = new Map();
+    const succeededMembershipDatesByAccount = new Map();
+
+    for (const row of membershipOrderRows) {
+        const accountId = String(row['Account ID'] || '').trim();
+        if (!accountId) continue;
+
+        const levelName = String(row['Membership Level'] || '').trim();
+        const tier = classifyMembershipTier(levelName);
+        if (tier === 'addon' || tier === 'unknown') continue;
+
+        const txStatus = String(row['Transaction Status'] || '').trim().toUpperCase();
+        const enrollId = String(row['Membership Enrollment ID'] || '').trim();
+        const startDate = parseFlexibleDateToISO(row['Membership Start Date']);
+        const expDate = parseFlexibleDateToISO(row['Membership Expiration Date']);
+        const enrollDate = parseFlexibleDateToISO(row['Membership Enrollment Date']);
+        const txDate = parseFlexibleDateToISO(row['Transaction Date']);
+        const effectiveDate = startDate || enrollDate || txDate;
+        const amount = parseFloat(row['Membership Total']) || parseFloat(row['Sub-total Amount']) || 0;
+
+        const cachedMember = recordsById.get(accountId);
+        const entry = {
+            accountId,
+            memberName: String(row['Full Name (F)'] || cachedMember?.name || `Member #${accountId}`).trim(),
+            email: String(row['Email 1'] || cachedMember?.email || '').trim(),
+            phone: String(row['Phone 1 Full Number (F)'] || cachedMember?.phone || '').trim(),
+            accountStatus: String(row['Account Current Membership Status'] || '').trim(),
+            enrollId,
+            enrollIdNum: parseInt(enrollId, 10) || 0,
+            levelName,
+            tier,
+            term: String(row['Membership Term'] || '').trim(),
+            startDate,
+            expDate,
+            txDate,
+            effectiveDate,
+            txStatus,
+            amount,
+            originDetail: String(row['Transaction Origin Detail'] || '').trim()
+        };
+
+        if (!enrollmentsByAccount.has(accountId)) {
+            enrollmentsByAccount.set(accountId, []);
+        }
+        enrollmentsByAccount.get(accountId).push(entry);
+
+        if (txStatus === 'SUCCEEDED' && (txDate || startDate)) {
+            if (!succeededMembershipDatesByAccount.has(accountId)) {
+                succeededMembershipDatesByAccount.set(accountId, []);
+            }
+            succeededMembershipDatesByAccount.get(accountId).push({
+                date: txDate || startDate,
+                level: levelName
+            });
+        }
+    }
+
+    const membershipChanges = [];
+
+    for (const [accountId, rawList] of enrollmentsByAccount.entries()) {
+        const dedupMap = new Map();
+        for (const item of rawList) {
+            const key = item.enrollId || `${item.levelName}|${item.effectiveDate}|${item.txStatus}`;
+            if (!dedupMap.has(key)) dedupMap.set(key, item);
+        }
+        const list = Array.from(dedupMap.values());
+
+        const succeeded = list
+            .filter((m) => m.txStatus === 'SUCCEEDED' && m.effectiveDate)
+            .sort((a, b) => {
+                if (a.effectiveDate !== b.effectiveDate) {
+                    return a.effectiveDate.localeCompare(b.effectiveDate);
+                }
+                return a.enrollIdNum - b.enrollIdNum;
+            });
+
+        const failedList = list.filter((m) => m.txStatus === 'FAILED');
+        const canceledRows = list.filter((m) => m.txStatus === 'CANCELED' || m.txStatus === 'CANCELLED' || m.txStatus === 'REFUNDED');
+
+        const accountStatus = list[0]?.accountStatus || '';
+        const latestSucceeded = succeeded.length > 0 ? succeeded[succeeded.length - 1] : null;
+
+        let prev = null;
+        for (let i = 0; i < succeeded.length; i++) {
+            const curr = succeeded[i];
+            if (i === 0) {
+                membershipChanges.push({
+                    id: `mem-new-${accountId}-${curr.enrollId || curr.effectiveDate}`,
+                    changeType: 'new_member',
+                    changeLabel: 'New Member',
+                    accountId,
+                    memberName: curr.memberName,
+                    email: curr.email,
+                    phone: curr.phone,
+                    date: curr.effectiveDate,
+                    dateFormatted: formatISOToMMDDYY(curr.effectiveDate),
+                    fromLevel: null,
+                    toLevel: curr.levelName,
+                    fromTier: null,
+                    toTier: curr.tier,
+                    amount: curr.amount,
+                    currentStatus: accountStatus,
+                    detail: curr.tier === 'club' ? 'Joined Club Membership' : 'Joined Full Membership'
+                });
+            } else if (prev) {
+                const levelChanged = prev.levelName.toLowerCase() !== curr.levelName.toLowerCase();
+                if (levelChanged) {
+                    let changeType = 'tier_change';
+                    let changeLabel = 'Changed Membership';
+                    const detail = `${prev.levelName} → ${curr.levelName}`;
+
+                    if (prev.tier === 'club' && curr.tier === 'full') {
+                        changeType = 'upgrade_to_full';
+                        changeLabel = 'Upgraded: Club → Full';
+                    } else if (prev.tier === 'full' && curr.tier === 'club') {
+                        changeType = 'downgrade_to_club';
+                        changeLabel = 'Downgraded: Full → Club';
+                    } else if (prev.tier === 'club' && curr.tier === 'club') {
+                        changeLabel = 'Switched Club';
+                    } else if (prev.tier === 'full' && curr.tier === 'full') {
+                        changeLabel = 'Changed Full Tier';
+                    }
+
+                    membershipChanges.push({
+                        id: `mem-chg-${accountId}-${curr.enrollId || curr.effectiveDate}`,
+                        changeType,
+                        changeLabel,
+                        accountId,
+                        memberName: curr.memberName,
+                        email: curr.email,
+                        phone: curr.phone,
+                        date: curr.effectiveDate,
+                        dateFormatted: formatISOToMMDDYY(curr.effectiveDate),
+                        fromLevel: prev.levelName,
+                        toLevel: curr.levelName,
+                        fromTier: prev.tier,
+                        toTier: curr.tier,
+                        amount: curr.amount,
+                        currentStatus: accountStatus,
+                        detail
+                    });
+                } else if (prev.expDate && curr.startDate) {
+                    const gapDays = diffDaysISO(prev.expDate, curr.startDate);
+                    if (gapDays !== null && gapDays > 14) {
+                        membershipChanges.push({
+                            id: `mem-rejoin-${accountId}-${curr.enrollId || curr.effectiveDate}`,
+                            changeType: 'rejoined',
+                            changeLabel: 'Rejoined Member',
+                            accountId,
+                            memberName: curr.memberName,
+                            email: curr.email,
+                            phone: curr.phone,
+                            date: curr.effectiveDate,
+                            dateFormatted: formatISOToMMDDYY(curr.effectiveDate),
+                            fromLevel: null,
+                            toLevel: curr.levelName,
+                            fromTier: null,
+                            toTier: curr.tier,
+                            amount: curr.amount,
+                            currentStatus: accountStatus,
+                            detail: `Rejoined after ${gapDays}-day gap`
+                        });
+                    }
+                }
+            }
+            prev = curr;
+        }
+
+        const hasActiveRenewalAfter = (refDate) => {
+            if (!refDate) return false;
+            return succeeded.some((s) => s.effectiveDate > refDate && (!s.expDate || s.expDate >= todayISO));
+        };
+
+        let recordedCancelDate = null;
+
+        for (const cRow of canceledRows) {
+            const cDate = cRow.txDate || cRow.effectiveDate;
+            if (!cDate) continue;
+            if (accountStatus.toLowerCase() === 'active' && hasActiveRenewalAfter(cDate)) continue;
+            if (accountStatus.toLowerCase() === 'active' && cRow.txStatus === 'REFUNDED') continue;
+
+            recordedCancelDate = cDate;
+            membershipChanges.push({
+                id: `mem-cancel-row-${accountId}-${cRow.enrollId || cDate}`,
+                changeType: 'canceled',
+                changeLabel: cRow.txStatus === 'REFUNDED' ? 'Refunded / Canceled' : 'Canceled Membership',
+                accountId,
+                memberName: cRow.memberName,
+                email: cRow.email,
+                phone: cRow.phone,
+                date: cDate,
+                dateFormatted: formatISOToMMDDYY(cDate),
+                fromLevel: cRow.levelName,
+                toLevel: null,
+                fromTier: cRow.tier,
+                toTier: null,
+                amount: cRow.amount,
+                currentStatus: accountStatus || 'Inactive',
+                detail: cRow.txStatus === 'REFUNDED' ? 'Membership refunded in Neon One' : 'Membership canceled in Neon One'
+            });
+        }
+
+        if (
+            accountStatus.toLowerCase() === 'inactive' &&
+            latestSucceeded &&
+            latestSucceeded.expDate &&
+            latestSucceeded.expDate <= todayISO
+        ) {
+            const expDate = latestSucceeded.expDate;
+            const duplicateNearCancel =
+                recordedCancelDate &&
+                Math.abs(diffDaysISO(recordedCancelDate, expDate) ?? 999) <= 35;
+
+            if (!duplicateNearCancel) {
+                const hadFailedRenewal = failedList.some((f) => {
+                    const fDate = f.txDate || f.effectiveDate;
+                    if (!fDate) return false;
+                    const delta = Math.abs(diffDaysISO(expDate, fDate) ?? 999);
+                    return delta <= 14;
+                });
+
+                membershipChanges.push({
+                    id: `mem-ended-${accountId}-${latestSucceeded.enrollId || expDate}`,
+                    changeType: 'canceled',
+                    changeLabel: hadFailedRenewal ? 'Lapsed (Failed Renewal)' : 'Canceled / Ended',
+                    accountId,
+                    memberName: latestSucceeded.memberName,
+                    email: latestSucceeded.email,
+                    phone: latestSucceeded.phone,
+                    date: expDate,
+                    dateFormatted: formatISOToMMDDYY(expDate),
+                    fromLevel: latestSucceeded.levelName,
+                    toLevel: null,
+                    fromTier: latestSucceeded.tier,
+                    toTier: null,
+                    amount: latestSucceeded.amount,
+                    currentStatus: 'Inactive',
+                    detail: hadFailedRenewal
+                        ? 'Auto-renewal failed and membership became Inactive'
+                        : 'Membership term ended / auto-renew canceled'
+                });
+            }
+        }
+    }
+
+    membershipChanges.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+    const funnelChangesMap = new Map();
+    for (const act of [...funnelChangeActivities, ...legacyMarkedNopeActivities]) {
+        const parsed = parseFunnelStageChangeFromActivity(act);
+        if (!parsed) continue;
+        if (!parsed.memberName && parsed.accountId) {
+            const cached = recordsById.get(parsed.accountId);
+            if (cached?.name) parsed.memberName = cached.name;
+        }
+        if (!funnelChangesMap.has(parsed.id)) {
+            funnelChangesMap.set(parsed.id, parsed);
+        }
+    }
+    const funnelStageChanges = Array.from(funnelChangesMap.values()).sort((a, b) =>
+        (b.date || '').localeCompare(a.date || '')
+    );
+
+    const funnelBreakdown = {
+        Lead: 0,
+        'Special Interests': 0,
+        Participant: 0,
+        Active: 0,
+        Leader: 0,
+        Nope: 0,
+        Untagged: 0,
+        total: recordsById.size
+    };
+    for (const rec of recordsById.values()) {
+        const stage = normalizeFunnelStage(rec.funnelStage || '');
+        if (stage && Object.prototype.hasOwnProperty.call(funnelBreakdown, stage)) {
+            funnelBreakdown[stage]++;
+        } else {
+            funnelBreakdown.Untagged++;
+        }
+    }
+
+    const failedTransactions = [];
+    for (let i = 0; i < failedOrderRows.length; i++) {
+        const row = failedOrderRows[i];
+        const accountId = String(row['Account ID'] || '').trim();
+        const txDate = parseFlexibleDateToISO(row['Transaction Date']) || '';
+        const cachedMember = recordsById.get(accountId);
+
+        const subTotal = parseFloat(row['Sub-total Amount']);
+        const fallbackTotal =
+            (parseFloat(row['Membership Total']) || 0) +
+            (parseFloat(row['Donation Total']) || 0) +
+            (parseFloat(row['Product Purchase Total']) || 0) +
+            (parseFloat(row['Event Registration Total']) || 0);
+        const amount = Number.isFinite(subTotal) && subTotal > 0 ? subTotal : fallbackTotal;
+
+        const category = classifyTransactionCategory(row);
+        const memLevel = String(row['Membership Level'] || '').trim();
+        const itemDescription =
+            String(row['Transaction Item Description'] || '').trim() ||
+            memLevel ||
+            String(row['Event Name'] || row['Product Name'] || row['Donation Campaign Name'] || 'Transaction').trim();
+
+        let resolved = false;
+        let resolvedDate = null;
+        if (category === 'membership' && accountId && txDate) {
+            const succList = succeededMembershipDatesByAccount.get(accountId) || [];
+            const later = succList
+                .filter((s) => s.date >= txDate && (!memLevel || s.level.toLowerCase() === memLevel.toLowerCase()))
+                .sort((a, b) => a.date.localeCompare(b.date));
+            if (later.length > 0) {
+                resolved = true;
+                resolvedDate = later[0].date;
+            }
+        }
+
+        const cardType = String(row['Credit Card Type'] || '').trim();
+        const cardLast4 = String(row['Credit Card Last 4 Digits'] || '').trim();
+        const cardExp = String(row['Credit Card Expiration Date'] || '').trim();
+
+        failedTransactions.push({
+            id: `fail-${accountId || 'anon'}-${txDate}-${row['Membership Enrollment ID'] || row['Donation ID'] || row['Event Registration ID'] || i}`,
+            accountId,
+            memberName: String(row['Full Name (F)'] || cachedMember?.name || (accountId ? `Member #${accountId}` : 'Unknown')).trim(),
+            email: String(row['Email 1'] || cachedMember?.email || '').trim(),
+            phone: String(row['Phone 1 Full Number (F)'] || cachedMember?.phone || '').trim(),
+            accountMembershipStatus: String(row['Account Current Membership Status'] || '').trim(),
+            date: txDate,
+            dateFormatted: formatISOToMMDDYY(txDate),
+            amount: Number(amount.toFixed(2)),
+            category,
+            itemDescription,
+            membershipLevel: memLevel || null,
+            originCategory: String(row['Transaction Origin Category'] || '').trim(),
+            originDetail: String(row['Transaction Origin Detail'] || '').trim(),
+            tenderType: String(row['Tender Type'] || '').trim(),
+            cardType: cardType || null,
+            cardLast4: cardLast4 || null,
+            cardExpiration: cardExp || null,
+            paymentNote: String(row['Payment Note'] || '').trim(),
+            resolved,
+            resolvedDate,
+            resolvedDateFormatted: resolvedDate ? formatISOToMMDDYY(resolvedDate) : ''
+        });
+    }
+
+    failedTransactions.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+    const payload = {
+        success: true,
+        generatedAt: new Date().toISOString(),
+        todayISO,
+        membershipChanges,
+        funnelStageChanges,
+        funnelBreakdown,
+        failedTransactions,
+        summary: {
+            totalMembershipChanges: membershipChanges.length,
+            totalFunnelStageChanges: funnelStageChanges.length,
+            totalFailedTransactions: failedTransactions.length,
+            unresolvedFailedTransactions: failedTransactions.filter((t) => !t.resolved).length
+        }
+    };
+
+    staffHighlightsCache = {
+        timestamp: Date.now(),
+        data: payload
+    };
+
+    console.log(
+        `✨ [Highlights API] Built in ${Date.now() - startTime}ms: ` +
+        `membershipChanges=${membershipChanges.length}, funnelChanges=${funnelStageChanges.length}, failedTx=${failedTransactions.length}`
+    );
+
+    return payload;
+}
+
+app.get('/api/staff/highlights', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+
+        if (
+            !forceRefresh &&
+            staffHighlightsCache.data &&
+            Date.now() - staffHighlightsCache.timestamp < STAFF_HIGHLIGHTS_CACHE_TTL_MS
+        ) {
+            return res.json({
+                ...staffHighlightsCache.data,
+                cached: true
+            });
+        }
+
+        if (!staffHighlightsBuildInFlight) {
+            staffHighlightsBuildInFlight = buildStaffHighlightsCache(forceRefresh).finally(() => {
+                staffHighlightsBuildInFlight = null;
+            });
+        }
+
+        const data = await staffHighlightsBuildInFlight;
+        res.json({
+            ...data,
+            cached: false
+        });
+    } catch (err) {
+        console.error('❌ [Highlights API] GET /api/staff/highlights error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });

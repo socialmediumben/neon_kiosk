@@ -1,3 +1,4 @@
 node_modules/
 .env
 scratch/
+funnel_stage_snapshot.json

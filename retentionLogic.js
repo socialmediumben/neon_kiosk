@@ -153,7 +153,8 @@ function classifyCheckInActivity(activity) {
     if (
         subjLower.includes('store self-checkout') ||
         subjLower.startsWith('retention outreach') ||
-        subjLower.startsWith('app feedback')
+        subjLower.startsWith('app feedback') ||
+        subjLower.startsWith('funnel stage change')
     ) {
         return { isCheckIn: false, kind: null, label: '' };
     }
@@ -200,7 +201,8 @@ function isAppGeneratedActivity(activity) {
         subjectRaw.startsWith('tool certification approved:') ||
         subjectRaw.startsWith('certification request:') ||
         subjectRaw.startsWith('buddy bubble') ||
-        subjectRaw.startsWith('app feedback')
+        subjectRaw.startsWith('app feedback') ||
+        subjectRaw.startsWith('funnel stage change')
     );
 }
 
@@ -231,6 +233,7 @@ function normalizeFunnelStage(raw) {
     const clean = String(raw || '').trim().toLowerCase();
     const map = {
         'nope': 'Nope',
+        'lead': 'Lead',
         'special interests': 'Special Interests',
         'participant': 'Participant',
         'active': 'Active',
