@@ -154,7 +154,8 @@ function classifyCheckInActivity(activity) {
         subjLower.includes('store self-checkout') ||
         subjLower.startsWith('retention outreach') ||
         subjLower.startsWith('app feedback') ||
-        subjLower.startsWith('funnel stage change')
+        subjLower.startsWith('funnel stage change') ||
+        subjLower.startsWith('sm invoice')
     ) {
         return { isCheckIn: false, kind: null, label: '' };
     }
@@ -202,7 +203,8 @@ function isAppGeneratedActivity(activity) {
         subjectRaw.startsWith('certification request:') ||
         subjectRaw.startsWith('buddy bubble') ||
         subjectRaw.startsWith('app feedback') ||
-        subjectRaw.startsWith('funnel stage change')
+        subjectRaw.startsWith('funnel stage change') ||
+        subjectRaw.startsWith('sm invoice')
     );
 }
 

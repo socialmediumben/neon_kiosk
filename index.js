@@ -38,6 +38,20 @@ const {
     upsertSecretConnection,
     removeSecretConnection
 } = require('./bubbleLogic');
+const {
+    normalizeInvoiceStatus,
+    generatePublicToken,
+    verifyPublicToken,
+    computeCoverageEndDate,
+    computeInvoiceTotals,
+    formatCentsUsd,
+    formatInvoiceNumber,
+    buildInvoiceSubject,
+    invoiceStatusToNeonStatusId,
+    buildInvoiceNoteText,
+    parseInvoiceFromActivity,
+    toPublicInvoice
+} = require('./invoiceLogic');
 
 const app = express();
 const port = process.env.PORT || 3000;
@@ -217,6 +231,10 @@ const DEFAULT_APP_SETTINGS = {
         buddyAvatarFieldId: '',
         buddyBucksFieldId: ''
     },
+    invoiceSettings: {
+        checkoutMode: 'neonpay',
+        fallbackFormUrl: process.env.NEON_INVOICE_FALLBACK_FORM_URL || 'https://socialmedium.app.neoncrm.com/forms/store-donation-form'
+    },
     buddyAssets: [],
     buddyLayerOrder: null
 };
@@ -365,6 +383,10 @@ app.post('/api/app-settings', async (req, res) => {
             storeSettings: {
                 ...(current.storeSettings || {}),
                 ...(incoming.storeSettings || {})
+            },
+            invoiceSettings: {
+                ...(current.invoiceSettings || DEFAULT_APP_SETTINGS.invoiceSettings),
+                ...(incoming.invoiceSettings || {})
             },
             impactSettings: {
                 ...(current.impactSettings || DEFAULT_APP_SETTINGS.impactSettings),
@@ -7512,6 +7534,1062 @@ app.get('/api/staff/highlights', async (req, res) => {
         });
     } catch (err) {
         console.error('❌ [Highlights API] GET /api/staff/highlights error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ============================================================================
+// Staff Invoices & Public Multi-Month Membership Checkout APIs
+// ============================================================================
+const INVOICES_FALLBACK_FILE = path.join(__dirname, 'invoices_fallback.json');
+const INVOICES_CACHE_TTL_MS = 60 * 1000; // 60s
+const INVOICE_CATALOG_CACHE_TTL_MS = 10 * 60 * 1000; // 10m
+
+let invoicesCache = {
+    timestamp: 0,
+    items: []
+};
+
+let invoiceCatalogCache = {
+    timestamp: 0,
+    data: null
+};
+
+const payingInvoiceLocks = new Set();
+
+function loadFallbackInvoices() {
+    try {
+        if (fs.existsSync(INVOICES_FALLBACK_FILE)) {
+            const parsed = JSON.parse(fs.readFileSync(INVOICES_FALLBACK_FILE, 'utf8'));
+            return Array.isArray(parsed) ? parsed : [];
+        }
+    } catch (_) {}
+    return [];
+}
+
+function saveFallbackInvoices(items) {
+    try {
+        fs.writeFileSync(INVOICES_FALLBACK_FILE, JSON.stringify(items, null, 2), 'utf8');
+    } catch (err) {
+        console.warn('⚠️ [Invoices API] Failed saving local fallback file:', err.message);
+    }
+}
+
+function getInvoicePaymentConfig(catalogProcessorSettings) {
+    const appSettings = getStoredAppSettings();
+    const invSettings = appSettings.invoiceSettings || DEFAULT_APP_SETTINGS.invoiceSettings;
+    const neonPay = catalogProcessorSettings?.neonPaySetting || {};
+    const merchantId = String(neonPay.merchantId || process.env.NEON_PAY_MERCHANT_ID || '').trim();
+    const publicKey = String(neonPay.publicKey || process.env.NEON_PAY_PUBLIC_KEY || '').trim();
+    const hasNeonPay = Boolean(merchantId && publicKey);
+    const configuredMode = invSettings.checkoutMode || 'neonpay';
+    return {
+        checkoutMode: hasNeonPay && configuredMode !== 'hosted_fallback' ? 'neonpay' : 'hosted_fallback',
+        merchantId,
+        publicKey,
+        fallbackFormUrl: String(
+            invSettings.fallbackFormUrl ||
+            DEFAULT_APP_SETTINGS.invoiceSettings.fallbackFormUrl
+        ).trim()
+    };
+}
+
+function getTierSortPriority(levelName) {
+    const lower = String(levelName || '').toLowerCase();
+    if (lower.includes('full membership')) return 1;
+    if (lower.includes('teen club') && !lower.includes('sponsored')) return 2;
+    if (lower.includes('club') && !lower.includes('sponsored')) return 3;
+    if (lower.includes('sponsored') && !lower.includes('teen')) return 4;
+    if (lower.includes('sponsored teen')) return 5;
+    if (lower.includes('fallbrook')) return 6;
+    if (lower.includes('founder')) return 7;
+    if (lower.includes('locker')) return 20;
+    return 10;
+}
+
+async function fetchInvoiceCatalogData(forceRefresh = false) {
+    const now = Date.now();
+    if (
+        !forceRefresh &&
+        invoiceCatalogCache.data &&
+        now - invoiceCatalogCache.timestamp < INVOICE_CATALOG_CACHE_TTL_MS
+    ) {
+        return invoiceCatalogCache.data;
+    }
+
+    const apiBase = getNeonApiUrl();
+    const [levelsRes, termsPage0Res, processorRes] = await Promise.all([
+        neonFetchWithRetry(`${apiBase}/memberships/levels?status=ACTIVE`, { method: 'GET' }),
+        neonFetchWithRetry(`${apiBase}/memberships/terms?pageSize=100&currentPage=0`, { method: 'GET' }),
+        neonFetchWithRetry(`${apiBase}/payments/processorSettings`, { method: 'GET' })
+    ]);
+
+    const levelsData = levelsRes.ok ? await levelsRes.json().catch(() => ({})) : {};
+    const termsPage0 = termsPage0Res.ok ? await termsPage0Res.json().catch(() => ({})) : {};
+    const processorSettings = processorRes.ok ? await processorRes.json().catch(() => ({})) : {};
+
+    const levels = Array.isArray(levelsData.membershipLevels) ? levelsData.membershipLevels : [];
+    const terms = Array.isArray(termsPage0.membershipTerms) ? [...termsPage0.membershipTerms] : [];
+
+    const totalTermPages = Number(termsPage0?.pagination?.totalPages || 1);
+    for (let page = 1; page < Math.min(totalTermPages, 5); page++) {
+        const nextRes = await neonFetchWithRetry(
+            `${apiBase}/memberships/terms?pageSize=100&currentPage=${page}`,
+            { method: 'GET' }
+        );
+        if (nextRes.ok) {
+            const nextData = await nextRes.json().catch(() => ({}));
+            if (Array.isArray(nextData.membershipTerms)) {
+                terms.push(...nextData.membershipTerms);
+            }
+        }
+    }
+
+    // Group terms by levelId; if a level has multiple distinct JOIN variants (like Locker Rental sizes),
+    // expose each distinct variant paired with its RENEW sibling.
+    const termsByLevel = new Map();
+    for (const t of terms) {
+        const lvlId = String(t.membershipLevel?.id || '').trim();
+        if (!lvlId) continue;
+        if (!termsByLevel.has(lvlId)) termsByLevel.set(lvlId, []);
+        termsByLevel.get(lvlId).push(t);
+    }
+
+    const tiers = [];
+    for (const lvl of levels) {
+        const lvlId = String(lvl.id || '').trim();
+        const lvlName = String(lvl.description || lvl.name || '').trim();
+        if (!lvlId || !lvlName) continue;
+
+        const lvlTerms = termsByLevel.get(lvlId) || [];
+        const joinTerms = lvlTerms.filter((t) => String(t.type || '').toUpperCase() === 'JOIN');
+        const renewTerms = lvlTerms.filter((t) => String(t.type || '').toUpperCase() === 'RENEW');
+
+        if (joinTerms.length <= 1) {
+            const primaryJoin = joinTerms[0] || lvlTerms[0];
+            const primaryRenew = renewTerms[0] || primaryJoin;
+            if (!primaryJoin) continue;
+            tiers.push({
+                key: `${lvlId}:${primaryJoin.id}`,
+                levelId: lvlId,
+                levelName: lvlName,
+                displayName: lvlName,
+                joinTermId: String(primaryJoin.id),
+                renewTermId: String(primaryRenew.id),
+                defaultMonthlyPriceCents: Math.round(Number(primaryJoin.fee || 0) * 100),
+                duration: Number(primaryJoin.duration || 1),
+                unit: String(primaryJoin.unit || 'MONTH').toUpperCase()
+            });
+        } else {
+            for (const jt of joinTerms) {
+                const baseLabel = String(jt.display || lvlName)
+                    .replace(/\s*\(join\)\s*/i, '')
+                    .trim();
+                const matchingRenew =
+                    renewTerms.find((rt) =>
+                        String(rt.display || '')
+                            .toLowerCase()
+                            .includes(baseLabel.toLowerCase().split(' ')[0])
+                    ) ||
+                    renewTerms[0] ||
+                    jt;
+                tiers.push({
+                    key: `${lvlId}:${jt.id}`,
+                    levelId: lvlId,
+                    levelName: lvlName,
+                    displayName: `${lvlName} — ${baseLabel}`,
+                    joinTermId: String(jt.id),
+                    renewTermId: String(matchingRenew.id),
+                    defaultMonthlyPriceCents: Math.round(Number(jt.fee || 0) * 100),
+                    duration: Number(jt.duration || 1),
+                    unit: String(jt.unit || 'MONTH').toUpperCase()
+                });
+            }
+        }
+    }
+
+    tiers.sort((a, b) => {
+        const pa = getTierSortPriority(a.levelName);
+        const pb = getTierSortPriority(b.levelName);
+        if (pa !== pb) return pa - pb;
+        return a.displayName.localeCompare(b.displayName);
+    });
+
+    const data = {
+        tiers,
+        processorSettings,
+        paymentConfig: getInvoicePaymentConfig(processorSettings),
+        fetchedAt: new Date().toISOString()
+    };
+
+    invoiceCatalogCache = { timestamp: now, data };
+    return data;
+}
+
+async function fetchAllInvoices(forceRefresh = false) {
+    const now = Date.now();
+    if (
+        !forceRefresh &&
+        invoicesCache.timestamp > 0 &&
+        now - invoicesCache.timestamp < INVOICES_CACHE_TTL_MS
+    ) {
+        return { items: invoicesCache.items, cached: true };
+    }
+
+    const neonItems = [];
+    if (process.env.NEON_ORG_ID && process.env.NEON_API_KEY) {
+        try {
+            const rows = await fetchPaginatedNeonSearch(
+                '/activities/search',
+                [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'SM Invoice' }],
+                [
+                    'Activity ID',
+                    'Activity Subject',
+                    'Activity Start Date',
+                    'Activity Status',
+                    'Activity Contact Account ID',
+                    'Account Name',
+                    'Activity Note'
+                ],
+                { pageSize: 200, maxPages: 10, delayMs: 80 }
+            );
+            for (const row of rows) {
+                const parsed = parseInvoiceFromActivity(row);
+                if (parsed && parsed.id) {
+                    neonItems.push(parsed);
+                }
+            }
+        } catch (err) {
+            console.warn('⚠️ [Invoices API] Neon search error:', err.message);
+        }
+    }
+
+    const fallbackItems = loadFallbackInvoices();
+    const byId = new Map();
+    for (const item of [...neonItems, ...fallbackItems]) {
+        if (item && item.id && !byId.has(item.id)) {
+            byId.set(item.id, item);
+        }
+    }
+
+    const merged = Array.from(byId.values()).sort((a, b) => {
+        const ta = new Date(a.createdAt || 0).getTime();
+        const tb = new Date(b.createdAt || 0).getTime();
+        return tb - ta;
+    });
+
+    invoicesCache = { timestamp: now, items: merged };
+    return { items: merged, cached: false };
+}
+
+async function fetchSingleInvoiceAuthoritative(invoiceId) {
+    const cleanId = String(invoiceId || '').trim();
+    if (!cleanId) return { invoice: null, rawActivity: null };
+
+    if (cleanId.startsWith('local_')) {
+        const fallback = loadFallbackInvoices();
+        const found = fallback.find((i) => String(i.id) === cleanId) || null;
+        return { invoice: found, rawActivity: null };
+    }
+
+    const apiBase = getNeonApiUrl();
+    const getRes = await neonFetchWithRetry(`${apiBase}/activities/${encodeURIComponent(cleanId)}`, {
+        method: 'GET'
+    });
+    if (!getRes.ok) {
+        return { invoice: null, rawActivity: null, status: getRes.status };
+    }
+    const rawActivity = await getRes.json().catch(() => null);
+    if (!rawActivity) return { invoice: null, rawActivity: null };
+    const parsed = parseInvoiceFromActivity({
+        id: rawActivity.id || cleanId,
+        subject: rawActivity.subject,
+        note: rawActivity.note,
+        activityDates: rawActivity.activityDates,
+        status: rawActivity.status,
+        clientAccount: rawActivity.clientAccount
+    });
+    return { invoice: parsed, rawActivity };
+}
+
+async function persistInvoiceUpdate(invoiceId, rawActivity, updatedInvoice) {
+    const cleanId = String(invoiceId || '').trim();
+    if (cleanId.startsWith('local_')) {
+        const fallback = loadFallbackInvoices();
+        const nextList = fallback.map((i) => (String(i.id) === cleanId ? updatedInvoice : i));
+        saveFallbackInvoices(nextList);
+        invoicesCache.items = invoicesCache.items.map((i) => (String(i.id) === cleanId ? updatedInvoice : i));
+        return { ok: true };
+    }
+
+    const apiBase = getNeonApiUrl();
+    const putPayload = {
+        ...(rawActivity || {}),
+        id: rawActivity?.id || cleanId,
+        subject: buildInvoiceSubject(updatedInvoice),
+        status: { id: invoiceStatusToNeonStatusId(updatedInvoice.status) },
+        note: buildInvoiceNoteText(updatedInvoice)
+    };
+
+    const putRes = await neonFetchWithRetry(`${apiBase}/activities/${encodeURIComponent(cleanId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(putPayload)
+    });
+
+    if (!putRes.ok) {
+        const errText = await putRes.text().catch(() => '');
+        return { ok: false, status: putRes.status, error: errText };
+    }
+
+    invoicesCache.items = [
+        updatedInvoice,
+        ...invoicesCache.items.filter((i) => String(i.id) !== cleanId)
+    ];
+    return { ok: true };
+}
+
+function isOnlineTokenRestrictionError(statusCode, rawBody) {
+    const text = String(rawBody || '').toLowerCase();
+    return (
+        text.includes('not possible to process online') ||
+        text.includes('online payment') && text.includes('not support') ||
+        text.includes('1024') ||
+        text.includes('gateway is not supported') ||
+        text.includes('payment tokens are only supported')
+    );
+}
+
+async function createNeonMembershipForInvoice(invoice, paymentBlock) {
+    const apiBase = getNeonApiUrl();
+    const todayISO = getLocalDateString();
+    const feeDollars = Number((invoice.totalCents / 100).toFixed(2));
+
+    const payload = {
+        accountId: String(invoice.memberAccountId),
+        membershipLevel: {
+            id: String(invoice.membershipLevelId),
+            name: String(invoice.membershipLevelName)
+        },
+        membershipTerm: {
+            id: String(invoice.membershipTermId)
+        },
+        autoRenewal: false,
+        enrollType: invoice.enrollType === 'RENEW' ? 'RENEW' : 'JOIN',
+        termUnit: 'MONTH',
+        termDuration: Number(invoice.months) || 1,
+        transactionDate: todayISO,
+        termStartDate: invoice.coverageStartDate,
+        termEndDate: invoice.coverageEndDate,
+        fee: feeDollars,
+        sendAcknowledgeEmail: false,
+        payments: [paymentBlock]
+    };
+
+    const createRes = await neonFetchWithRetry(`${apiBase}/memberships`, {
+        method: 'POST',
+        headers: {
+            'NEON-API-VERSION': '2.12'
+        },
+        body: JSON.stringify(payload)
+    });
+
+    const rawText = await createRes.text().catch(() => '');
+    let data = null;
+    try {
+        data = JSON.parse(rawText);
+    } catch (_) {}
+
+    if (!createRes.ok) {
+        let errMsg = `Neon CRM rejected membership creation (HTTP ${createRes.status}).`;
+        if (Array.isArray(data) && data[0]?.message) {
+            errMsg = data.map((e) => e.message).join(' · ');
+        } else if (data?.message || data?.error) {
+            errMsg = data.message || data.error;
+        } else if (rawText) {
+            errMsg = rawText.slice(0, 300);
+        }
+        return {
+            ok: false,
+            status: createRes.status,
+            error: errMsg,
+            rawText,
+            onlineTokenRestricted: isOnlineTokenRestrictionError(createRes.status, rawText)
+        };
+    }
+
+    const membershipId = String(data?.id || '').trim();
+    const paymentResp = data?.paymentResponse || {};
+    const paymentStatus = String(paymentResp.status || data?.status || '').toUpperCase();
+
+    if (paymentStatus === 'FAILED' || paymentStatus === 'ERROR' || paymentStatus === 'CANCELED') {
+        return {
+            ok: false,
+            status: 402,
+            error: paymentResp.statusMessage || `Payment was declined (${paymentStatus}).`,
+            rawText,
+            onlineTokenRestricted: false
+        };
+    }
+
+    // Verify Neon preserved the full multi-month termEndDate; if Neon defaulted to 1 month, extend it!
+    if (membershipId && invoice.coverageEndDate) {
+        try {
+            const verifyRes = await neonFetchWithRetry(`${apiBase}/memberships/${encodeURIComponent(membershipId)}`, {
+                method: 'GET',
+                headers: { 'NEON-API-VERSION': '2.12' }
+            });
+            if (verifyRes.ok) {
+                const memObj = await verifyRes.json().catch(() => null);
+                const actualEnd = parseFlexibleDateToISO(memObj?.termEndDate);
+                if (actualEnd && actualEnd !== invoice.coverageEndDate) {
+                    console.log(
+                        `🔧 [Invoices API] Adjusting Membership #${membershipId} termEndDate ${actualEnd} -> ${invoice.coverageEndDate} (${invoice.months} mos)`
+                    );
+                    const patchPayload = {
+                        ...memObj,
+                        termStartDate: invoice.coverageStartDate,
+                        termEndDate: invoice.coverageEndDate,
+                        termDuration: Number(invoice.months) || 1,
+                        termUnit: 'MONTH',
+                        autoRenewal: false
+                    };
+                    let fixRes = await neonFetchWithRetry(
+                        `${apiBase}/memberships/${encodeURIComponent(membershipId)}`,
+                        {
+                            method: 'PATCH',
+                            headers: { 'NEON-API-VERSION': '2.12' },
+                            body: JSON.stringify({
+                                termStartDate: invoice.coverageStartDate,
+                                termEndDate: invoice.coverageEndDate,
+                                termDuration: Number(invoice.months) || 1,
+                                termUnit: 'MONTH',
+                                autoRenewal: false
+                            })
+                        }
+                    );
+                    if (!fixRes.ok) {
+                        fixRes = await neonFetchWithRetry(
+                            `${apiBase}/memberships/${encodeURIComponent(membershipId)}`,
+                            {
+                                method: 'PUT',
+                                headers: { 'NEON-API-VERSION': '2.12' },
+                                body: JSON.stringify(patchPayload)
+                            }
+                        );
+                    }
+                    if (!fixRes.ok) {
+                        const fixErr = await fixRes.text().catch(() => '');
+                        console.warn(`⚠️ [Invoices API] Failed extending termEndDate on #${membershipId}: ${fixErr}`);
+                    }
+                }
+            }
+        } catch (verifyErr) {
+            console.warn(`⚠️ [Invoices API] Post-create membership date check warning:`, verifyErr.message);
+        }
+    }
+
+    // Update live retention cache so Staff Portal immediately sees the beneficiary as Active
+    const cachedRec = retentionReportsCache?.recordsById?.get(String(invoice.memberAccountId));
+    if (cachedRec) {
+        cachedRec.membershipStatus = 'Active';
+    }
+
+    return {
+        ok: true,
+        membershipId,
+        paymentId: String(paymentResp.id || ''),
+        paymentStatus: paymentResp.status || data?.status || 'Succeeded',
+        raw: data
+    };
+}
+
+// 1. GET /api/invoices/catalog — Active Neon membership tiers + Neon Pay public settings
+app.get('/api/invoices/catalog', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const catalog = await fetchInvoiceCatalogData(forceRefresh);
+        res.json({
+            success: true,
+            tiers: catalog.tiers,
+            paymentConfig: catalog.paymentConfig,
+            fetchedAt: catalog.fetchedAt
+        });
+    } catch (err) {
+        console.error('❌ [Invoices API] GET /api/invoices/catalog error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 2. GET /api/invoices/member-context/:accountId — Current membership & smart start date
+app.get('/api/invoices/member-context/:accountId', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const accountId = String(req.params.accountId || '').trim();
+        if (!accountId || !/^\d+$/.test(accountId)) {
+            return res.status(400).json({ success: false, error: 'Valid numeric accountId is required.' });
+        }
+
+        const apiBase = getNeonApiUrl();
+        const [accRes, memRes] = await Promise.all([
+            neonFetchWithRetry(`${apiBase}/accounts/${encodeURIComponent(accountId)}`, { method: 'GET' }),
+            neonFetchWithRetry(
+                `${apiBase}/accounts/${encodeURIComponent(accountId)}/memberships?pageSize=25&currentPage=0`,
+                { method: 'GET' }
+            )
+        ]);
+
+        if (!accRes.ok) {
+            return res.status(accRes.status).json({ success: false, error: 'Failed to load Neon member profile.' });
+        }
+
+        const accData = await accRes.json().catch(() => ({}));
+        const ind = accData.individualAccount || {};
+        const contact = ind.primaryContact || {};
+        const fullName = `${contact.firstName || ''} ${contact.lastName || ''}`.trim() || `Account #${accountId}`;
+        const email = String(contact.email1 || '').trim();
+        const currentStatus = String(ind.accountCurrentMembershipStatus || 'None').trim() || 'None';
+
+        const memData = memRes.ok ? await memRes.json().catch(() => ({})) : {};
+        const memberships = Array.isArray(memData.memberships) ? memData.memberships : [];
+        const todayISO = getLocalDateString();
+
+        // Find any active or future-ending succeeded membership
+        let latestActiveEnd = null;
+        let activeLevelId = null;
+        let activeLevelName = null;
+        let hasPriorMembership = memberships.length > 0;
+
+        for (const m of memberships) {
+            const st = String(m.status || '').toUpperCase();
+            if (st && st !== 'SUCCEEDED') continue;
+            const endISO = parseFlexibleDateToISO(m.termEndDate);
+            if (endISO && endISO >= todayISO) {
+                if (!latestActiveEnd || endISO > latestActiveEnd) {
+                    latestActiveEnd = endISO;
+                    activeLevelId = String(m.membershipLevel?.id || '') || null;
+                    activeLevelName = String(m.membershipLevel?.name || '') || null;
+                }
+            }
+        }
+
+        const recommendedStartDate = latestActiveEnd ? addDaysToISO(latestActiveEnd, 1) : todayISO;
+        const recommendedEnrollType = latestActiveEnd || hasPriorMembership ? 'RENEW' : 'JOIN';
+
+        res.json({
+            success: true,
+            member: {
+                accountId,
+                fullName,
+                email,
+                currentStatus,
+                activeLevelId,
+                activeLevelName,
+                activeTermEnd: latestActiveEnd,
+                hasPriorMembership,
+                recommendedStartDate,
+                recommendedEnrollType
+            }
+        });
+    } catch (err) {
+        console.error('❌ [Invoices API] GET /api/invoices/member-context error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 3. GET /api/invoices — List all staff invoices + KPI summary
+app.get('/api/invoices', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const forceRefresh = req.query.refresh === 'true';
+        const [{ items, cached }, catalog] = await Promise.all([
+            fetchAllInvoices(forceRefresh),
+            fetchInvoiceCatalogData(false).catch(() => null)
+        ]);
+
+        let unpaidCount = 0;
+        let unpaidTotalCents = 0;
+        let paidCount = 0;
+        let paidTotalCents = 0;
+        let voidCount = 0;
+
+        for (const inv of items) {
+            if (inv.status === 'paid') {
+                paidCount++;
+                paidTotalCents += Number(inv.totalCents || 0);
+            } else if (inv.status === 'void') {
+                voidCount++;
+            } else {
+                unpaidCount++;
+                unpaidTotalCents += Number(inv.totalCents || 0);
+            }
+        }
+
+        res.json({
+            success: true,
+            cached,
+            summary: {
+                totalCount: items.length,
+                unpaidCount,
+                unpaidTotalCents,
+                paidCount,
+                paidTotalCents,
+                voidCount
+            },
+            paymentConfig: catalog?.paymentConfig || getInvoicePaymentConfig(null),
+            invoices: items
+        });
+    } catch (err) {
+        console.error('❌ [Invoices API] GET /api/invoices error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 4. POST /api/invoices — Create a new multi-month membership invoice
+app.post('/api/invoices', async (req, res) => {
+    try {
+        const body = req.body || {};
+        const memberAccountId = String(body.memberAccountId || '').trim();
+        const memberName = String(body.memberName || '').trim().slice(0, 120);
+        const memberEmail = String(body.memberEmail || '').trim().slice(0, 120);
+        const membershipLevelId = String(body.membershipLevelId || '').trim();
+        const membershipLevelName = String(body.membershipLevelName || '').trim().slice(0, 120);
+        const membershipTermId = String(body.membershipTermId || '').trim();
+        const enrollType = body.enrollType === 'RENEW' ? 'RENEW' : 'JOIN';
+
+        if (!memberAccountId || !/^\d+$/.test(memberAccountId)) {
+            return res.status(400).json({ success: false, error: 'Please select a valid Neon member account.' });
+        }
+        if (!membershipLevelId || !membershipTermId) {
+            return res.status(400).json({ success: false, error: 'Please select a valid membership tier.' });
+        }
+
+        const payerIsMember = Boolean(body.payerIsMember);
+        const payerName = String(body.payerName || (payerIsMember ? memberName : '')).trim().slice(0, 120);
+        const payerEmail = String(body.payerEmail || (payerIsMember ? memberEmail : '')).trim().slice(0, 120);
+        const payerPhone = String(body.payerPhone || '').trim().slice(0, 40);
+
+        if (!payerName) {
+            return res.status(400).json({ success: false, error: 'Please enter the payer name (e.g. parent, grandparent, or member).' });
+        }
+
+        const startISO = parseFlexibleDateToISO(body.coverageStartDate) || getLocalDateString();
+        const totals = computeInvoiceTotals({
+            unitPriceCents: body.unitPriceCents,
+            months: body.months,
+            discountCents: body.discountCents
+        });
+
+        if (totals.totalCents <= 0) {
+            return res.status(400).json({ success: false, error: 'Invoice total must be greater than $0.00.' });
+        }
+
+        const endISO = computeCoverageEndDate(startISO, totals.months);
+        const dueDate = parseFlexibleDateToISO(body.dueDate) || '';
+        const payerMemo = String(body.payerMemo || '').trim().slice(0, 800);
+        const staffNotes = String(body.staffNotes || '').trim().slice(0, 800);
+        const createdByName = String(body.createdByName || 'Staff').trim().slice(0, 100);
+        const createdByAccountId = String(body.createdByAccountId || '').trim().slice(0, 40);
+
+        const nowIso = new Date().toISOString();
+        const todayISO = getLocalDateString();
+        const publicToken = generatePublicToken();
+
+        const draftInvoice = {
+            id: '',
+            source: 'neon',
+            invoiceNumber: 'PENDING',
+            publicToken,
+            status: 'unpaid',
+            memberAccountId,
+            memberName: memberName || `Account #${memberAccountId}`,
+            memberEmail,
+            payerIsMember,
+            payerName,
+            payerEmail,
+            payerPhone,
+            membershipLevelId,
+            membershipLevelName: membershipLevelName || 'Membership',
+            membershipTermId,
+            enrollType,
+            months: totals.months,
+            unitPriceCents: totals.unitPriceCents,
+            subtotalCents: totals.subtotalCents,
+            discountCents: totals.discountCents,
+            totalCents: totals.totalCents,
+            coverageStartDate: startISO,
+            coverageEndDate: endISO,
+            dueDate,
+            payerMemo,
+            staffNotes,
+            createdByName,
+            createdByAccountId,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            paidAt: null,
+            paidByName: null,
+            paidByEmail: null,
+            paymentMethod: null,
+            paymentTransactionNumber: null,
+            paymentLast4: null,
+            neonMembershipId: null,
+            voidedAt: null,
+            voidReason: null
+        };
+
+        let createdId = null;
+        let storedInNeon = false;
+
+        if (process.env.NEON_ORG_ID && process.env.NEON_API_KEY) {
+            const apiBase = getNeonApiUrl();
+            const activityPayload = {
+                subject: buildInvoiceSubject({ ...draftInvoice, invoiceNumber: 'NEW' }),
+                status: { id: '1' }, // Not Started (Unpaid)
+                priority: 'Normal',
+                activityDates: {
+                    startDate: todayISO,
+                    timeZone: { id: '82' }
+                },
+                clientAccount: [{ accountId: memberAccountId }],
+                note: buildInvoiceNoteText(draftInvoice)
+            };
+
+            let actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                method: 'POST',
+                body: JSON.stringify(activityPayload)
+            });
+
+            if (!actRes.ok && actRes.status === 400) {
+                activityPayload.status = { id: '4' };
+                actRes = await neonFetchWithRetry(`${apiBase}/activities`, {
+                    method: 'POST',
+                    body: JSON.stringify(activityPayload)
+                });
+            }
+
+            if (actRes.ok) {
+                const actData = await actRes.json().catch(() => ({}));
+                createdId = String(actData.id || '').trim() || null;
+                storedInNeon = Boolean(createdId);
+            } else {
+                const errText = await actRes.text().catch(() => '');
+                console.warn(`⚠️ [Invoices API] Neon POST /activities failed (HTTP ${actRes.status}): ${errText}`);
+            }
+        }
+
+        const finalId = createdId || `local_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const invoiceNumber = formatInvoiceNumber(finalId, nowIso);
+        const finalInvoice = {
+            ...draftInvoice,
+            id: finalId,
+            source: storedInNeon ? 'neon' : 'local',
+            invoiceNumber
+        };
+
+        if (storedInNeon && createdId) {
+            // Stamp final invoiceNumber into subject & note right away
+            const { rawActivity } = await fetchSingleInvoiceAuthoritative(createdId);
+            await persistInvoiceUpdate(createdId, rawActivity, finalInvoice);
+        } else {
+            const fallback = loadFallbackInvoices();
+            fallback.unshift(finalInvoice);
+            saveFallbackInvoices(fallback);
+        }
+
+        invoicesCache.items = [finalInvoice, ...invoicesCache.items.filter((i) => String(i.id) !== finalId)];
+        if (!invoicesCache.timestamp) invoicesCache.timestamp = Date.now();
+
+        console.log(
+            `🧾 [Invoices API] Created ${invoiceNumber} for ${finalInvoice.memberName} (#${memberAccountId}) — ` +
+            `${formatCentsUsd(finalInvoice.totalCents)} (${finalInvoice.months} mos ${finalInvoice.membershipLevelName}) | Payer: ${payerName}`
+        );
+
+        res.json({ success: true, storedInNeon, invoice: finalInvoice });
+    } catch (err) {
+        console.error('❌ [Invoices API] POST /api/invoices error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 5. GET /api/invoices/:invoiceId — Public sanitized invoice read (requires ?k=<publicToken>)
+app.get('/api/invoices/:invoiceId', async (req, res) => {
+    try {
+        res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        const invoiceId = String(req.params.invoiceId || '').trim();
+        const providedKey = String(req.query.k || '').trim();
+
+        const [{ invoice }, catalog] = await Promise.all([
+            fetchSingleInvoiceAuthoritative(invoiceId),
+            fetchInvoiceCatalogData(false).catch(() => null)
+        ]);
+
+        if (!invoice || !verifyPublicToken(invoice.publicToken, providedKey)) {
+            return res.status(404).json({
+                success: false,
+                error: 'Invoice not found or payment link is invalid.'
+            });
+        }
+
+        const paymentConfig = catalog?.paymentConfig || getInvoicePaymentConfig(null);
+        res.json({
+            success: true,
+            invoice: toPublicInvoice(invoice, paymentConfig)
+        });
+    } catch (err) {
+        console.error('❌ [Invoices API] GET /api/invoices/:invoiceId error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// 6. POST /api/invoices/:invoiceId/pay — Public Neon Pay tokenized payment -> activates member in Neon CRM
+app.post('/api/invoices/:invoiceId/pay', async (req, res) => {
+    const invoiceId = String(req.params.invoiceId || '').trim();
+    if (!invoiceId) {
+        return res.status(400).json({ success: false, error: 'Invoice ID is required.' });
+    }
+
+    if (payingInvoiceLocks.has(invoiceId)) {
+        return res.status(409).json({
+            success: false,
+            error: 'A payment for this invoice is already being processed. Please wait a moment.'
+        });
+    }
+
+    payingInvoiceLocks.add(invoiceId);
+    try {
+        const body = req.body || {};
+        const providedKey = String(body.k || '').trim();
+        const paymentToken = String(body.token || '').trim();
+        const cardholderFirstName = String(body.firstName || '').trim().slice(0, 80);
+        const cardholderLastName = String(body.lastName || '').trim().slice(0, 80);
+        const payerEmail = String(body.email || '').trim().slice(0, 120);
+        const billing = body.billingAddress || {};
+
+        const { invoice, rawActivity } = await fetchSingleInvoiceAuthoritative(invoiceId);
+        if (!invoice || !verifyPublicToken(invoice.publicToken, providedKey)) {
+            return res.status(404).json({
+                success: false,
+                error: 'Invoice not found or payment link is invalid.'
+            });
+        }
+
+        if (invoice.status === 'paid') {
+            const catalog = await fetchInvoiceCatalogData(false).catch(() => null);
+            return res.status(409).json({
+                success: false,
+                alreadyPaid: true,
+                error: 'This invoice has already been paid.',
+                invoice: toPublicInvoice(invoice, catalog?.paymentConfig || getInvoicePaymentConfig(null))
+            });
+        }
+
+        if (invoice.status === 'void') {
+            return res.status(410).json({
+                success: false,
+                error: 'This invoice has been voided and can no longer be paid.'
+            });
+        }
+
+        if (!paymentToken) {
+            return res.status(400).json({
+                success: false,
+                error: 'Missing secure payment token from Neon Pay. Please check your card details and try again.'
+            });
+        }
+
+        const feeDollars = Number((invoice.totalCents / 100).toFixed(2));
+        const paidByName = `${cardholderFirstName} ${cardholderLastName}`.trim() || invoice.payerName;
+        const paymentNote =
+            `Paid via Social Medium Invoice #${invoice.invoiceNumber} by ${paidByName}` +
+            (payerEmail ? ` (${payerEmail})` : '') +
+            ` for ${invoice.memberName} (${invoice.months} mo${invoice.months === 1 ? '' : 's'} ${invoice.membershipLevelName}, ${invoice.coverageStartDate} to ${invoice.coverageEndDate}).`;
+
+        const paymentBlock = {
+            amount: feeDollars,
+            tenderType: 4, // Credit Card (Online)
+            note: paymentNote,
+            creditCardOnline: {
+                token: paymentToken,
+                cardHolderEmail: payerEmail || invoice.payerEmail || invoice.memberEmail || undefined,
+                billingAddress: {
+                    addressLine1: String(billing.addressLine1 || '').trim(),
+                    addressLine2: String(billing.addressLine2 || '').trim() || undefined,
+                    city: String(billing.city || '').trim(),
+                    stateProvinceCode: String(billing.stateProvinceCode || '').trim().toUpperCase(),
+                    countryId: '1', // United States
+                    zipCode: String(billing.zipCode || '').trim()
+                }
+            }
+        };
+
+        const neonResult = await createNeonMembershipForInvoice(invoice, paymentBlock);
+        const catalog = await fetchInvoiceCatalogData(false).catch(() => null);
+        const paymentConfig = catalog?.paymentConfig || getInvoicePaymentConfig(null);
+
+        if (!neonResult.ok) {
+            console.warn(
+                `⚠️ [Invoices API] Payment failed for ${invoice.invoiceNumber}: ${neonResult.error} (restricted=${neonResult.onlineTokenRestricted})`
+            );
+            return res.status(neonResult.status >= 400 && neonResult.status < 600 ? neonResult.status : 400).json({
+                success: false,
+                onlineTokenRestricted: Boolean(neonResult.onlineTokenRestricted),
+                fallbackFormUrl: paymentConfig.fallbackFormUrl,
+                error: neonResult.error
+            });
+        }
+
+        const nowIso = new Date().toISOString();
+        const updatedInvoice = {
+            ...invoice,
+            status: 'paid',
+            updatedAt: nowIso,
+            paidAt: nowIso,
+            paidByName,
+            paidByEmail: payerEmail || invoice.payerEmail || null,
+            paymentMethod: 'Credit Card (Neon Pay)',
+            paymentTransactionNumber: neonResult.paymentId || null,
+            paymentLast4: String(body.cardLast4 || '').replace(/\D/g, '').slice(-4) || null,
+            neonMembershipId: neonResult.membershipId || null
+        };
+
+        await persistInvoiceUpdate(invoiceId, rawActivity, updatedInvoice);
+
+        console.log(
+            `✅ [Invoices API] PAID ${updatedInvoice.invoiceNumber} (${formatCentsUsd(updatedInvoice.totalCents)}) | ` +
+            `Member #${updatedInvoice.memberAccountId} (${updatedInvoice.memberName}) Membership #${updatedInvoice.neonMembershipId} | Payer: ${paidByName}`
+        );
+
+        res.json({
+            success: true,
+            invoice: toPublicInvoice(updatedInvoice, paymentConfig)
+        });
+    } catch (err) {
+        console.error('❌ [Invoices API] POST /api/invoices/:invoiceId/pay error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    } finally {
+        payingInvoiceLocks.delete(invoiceId);
+    }
+});
+
+// 7. POST /api/invoices/:invoiceId/activate — Staff manual/offline/fallback settlement -> activates member in Neon CRM
+app.post('/api/invoices/:invoiceId/activate', async (req, res) => {
+    const invoiceId = String(req.params.invoiceId || '').trim();
+    if (!invoiceId) {
+        return res.status(400).json({ success: false, error: 'Invoice ID is required.' });
+    }
+    if (payingInvoiceLocks.has(invoiceId)) {
+        return res.status(409).json({ success: false, error: 'Invoice is currently being processed.' });
+    }
+
+    payingInvoiceLocks.add(invoiceId);
+    try {
+        const body = req.body || {};
+        const { invoice, rawActivity } = await fetchSingleInvoiceAuthoritative(invoiceId);
+        if (!invoice) {
+            return res.status(404).json({ success: false, error: 'Invoice not found.' });
+        }
+        if (invoice.status === 'paid') {
+            return res.status(409).json({ success: false, error: 'Invoice is already marked paid.', invoice });
+        }
+        if (invoice.status === 'void') {
+            return res.status(400).json({ success: false, error: 'Cannot activate a voided invoice.' });
+        }
+
+        const tenderType = Number(body.tenderType) || 2; // 2 = Credit Card (Offline), 1 = Cash, 3 = Check, 10 = Other
+        const tenderLabels = {
+            1: 'Cash',
+            2: 'Credit Card (Offline / Neon Hosted Form)',
+            3: 'Check',
+            8: 'Electronic Funds Transfer (Offline)',
+            10: 'Other'
+        };
+        const paymentMethodLabel = String(body.paymentMethodLabel || tenderLabels[tenderType] || 'Offline Payment');
+        const referenceNumber = String(body.referenceNumber || '').trim().slice(0, 80);
+        const paidByName = String(body.paidByName || invoice.payerName).trim().slice(0, 120);
+        const staffName = String(body.staffName || 'Staff').trim().slice(0, 100);
+        const feeDollars = Number((invoice.totalCents / 100).toFixed(2));
+        const todayISO = getLocalDateString();
+
+        const paymentNote =
+            `Settled via Social Medium Invoice #${invoice.invoiceNumber} (${paymentMethodLabel}) by ${paidByName}` +
+            (referenceNumber ? ` · Ref: ${referenceNumber}` : '') +
+            ` · Activated by ${staffName} for ${invoice.memberName} (${invoice.months} mos ${invoice.membershipLevelName}, ${invoice.coverageStartDate} to ${invoice.coverageEndDate}).`;
+
+        const paymentBlock = {
+            amount: feeDollars,
+            tenderType,
+            receivedDate: todayISO,
+            note: paymentNote
+        };
+
+        const neonResult = await createNeonMembershipForInvoice(invoice, paymentBlock);
+        if (!neonResult.ok) {
+            return res.status(neonResult.status >= 400 && neonResult.status < 600 ? neonResult.status : 400).json({
+                success: false,
+                error: neonResult.error
+            });
+        }
+
+        const nowIso = new Date().toISOString();
+        const updatedInvoice = {
+            ...invoice,
+            status: 'paid',
+            updatedAt: nowIso,
+            paidAt: nowIso,
+            paidByName,
+            paidByEmail: invoice.payerEmail || null,
+            paymentMethod: paymentMethodLabel,
+            paymentTransactionNumber: referenceNumber || neonResult.paymentId || null,
+            neonMembershipId: neonResult.membershipId || null
+        };
+
+        await persistInvoiceUpdate(invoiceId, rawActivity, updatedInvoice);
+
+        console.log(
+            `✅ [Invoices API] ACTIVATED ${updatedInvoice.invoiceNumber} (${paymentMethodLabel}) | ` +
+            `Member #${updatedInvoice.memberAccountId} Membership #${updatedInvoice.neonMembershipId}`
+        );
+
+        res.json({ success: true, invoice: updatedInvoice });
+    } catch (err) {
+        console.error('❌ [Invoices API] POST /api/invoices/:invoiceId/activate error:', err.message);
+        res.status(500).json({ success: false, error: err.message });
+    } finally {
+        payingInvoiceLocks.delete(invoiceId);
+    }
+});
+
+// 8. POST /api/invoices/:invoiceId/void — Staff voids an unpaid invoice
+app.post('/api/invoices/:invoiceId/void', async (req, res) => {
+    try {
+        const invoiceId = String(req.params.invoiceId || '').trim();
+        const reason = String(req.body?.reason || 'Voided by staff').trim().slice(0, 240);
+        const { invoice, rawActivity } = await fetchSingleInvoiceAuthoritative(invoiceId);
+        if (!invoice) {
+            return res.status(404).json({ success: false, error: 'Invoice not found.' });
+        }
+        if (invoice.status === 'paid') {
+            return res.status(400).json({ success: false, error: 'Cannot void an invoice that has already been paid.' });
+        }
+
+        const nowIso = new Date().toISOString();
+        const updatedInvoice = {
+            ...invoice,
+            status: 'void',
+            updatedAt: nowIso,
+            voidedAt: nowIso,
+            voidReason: reason
+        };
+
+        const persistRes = await persistInvoiceUpdate(invoiceId, rawActivity, updatedInvoice);
+        if (!persistRes.ok) {
+            return res.status(500).json({ success: false, error: `Failed to void invoice: ${persistRes.error}` });
+        }
+
+        console.log(`🚫 [Invoices API] VOIDED ${updatedInvoice.invoiceNumber} (${reason})`);
+        res.json({ success: true, invoice: updatedInvoice });
+    } catch (err) {
+        console.error('❌ [Invoices API] POST /api/invoices/:invoiceId/void error:', err.message);
         res.status(500).json({ success: false, error: err.message });
     }
 });
