@@ -1061,7 +1061,12 @@ async function syncGameRoomPresetsFromSheet(force = false) {
                 stored.forEach(p => { if (p && p.id) map.set(p.id, p); });
                 asData.presets.forEach(p => {
                     if (p && p.id) {
-                        map.set(p.id, { ...(map.get(p.id) || {}), ...p });
+                        const existing = map.get(p.id) || {};
+                        const cleaned = {};
+                        Object.keys(p).forEach(k => {
+                            if (p[k] !== undefined && p[k] !== '') cleaned[k] = p[k];
+                        });
+                        map.set(p.id, { ...existing, ...cleaned });
                     }
                 });
                 const merged = Array.from(map.values()).sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
@@ -1116,6 +1121,7 @@ app.post('/api/gameroom-presets', (req, res) => {
         const {
             id, name, description, lightingName, lightingHex, brightness,
             windowMedia, windowMediaUrl, frameMedia, frameMediaUrl, tableMedia, tableMediaUrl,
+            showWindowMullions, tableGridEnabled, tableGridShape, tableGridColor, tableWhiteBorder,
             tag, cardId, uploaderName, visibility
         } = req.body || {};
 
@@ -1137,6 +1143,11 @@ app.post('/api/gameroom-presets', (req, res) => {
             frameMediaUrl: frameMediaUrl || '',
             tableMedia: tableMedia || 'Custom Tabletop Battlemap',
             tableMediaUrl: tableMediaUrl || '',
+            showWindowMullions: showWindowMullions !== undefined ? Boolean(showWindowMullions) : true,
+            tableGridEnabled: tableGridEnabled !== undefined ? Boolean(tableGridEnabled) : true,
+            tableGridShape: tableGridShape === 'hex' ? 'hex' : 'square',
+            tableGridColor: typeof tableGridColor === 'string' && tableGridColor.trim() ? tableGridColor.trim() : 'rgba(255, 215, 0, 0.35)',
+            tableWhiteBorder: typeof tableWhiteBorder === 'boolean' ? tableWhiteBorder : null,
             tag: tag ? tag.trim() : 'Custom',
             cardId: cardId ? String(cardId).trim() : '',
             uploaderName: uploaderName ? uploaderName.trim() : 'Member',
