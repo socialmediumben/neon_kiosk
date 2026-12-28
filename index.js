@@ -1683,85 +1683,121 @@ app.post('/api/config', (req, res) => {
 });
 
 // API: Fetch Events with Attendee Counts
+const DASHBOARD_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
+let dashboardEventsCache = { timestamp: 0, events: [] };
+let dashboardEventsInFlight = null;
+
 app.get('/api/events', async (req, res) => {
     if (!process.env.NEON_ORG_ID || !process.env.NEON_API_KEY) {
         return res.status(503).json({ success: false, message: 'Neon CRM API not configured.' });
     }
 
     try {
-        const auth = getNeonAuth();
-        const apiBase = getNeonApiUrl();
+        const isDefaultQuery = !req.query.after && !req.query.before;
+        const forceRefresh = req.query.refresh === 'true';
+        const now = Date.now();
 
-        const searchFields = [];
-        if (req.query.after) {
-            searchFields.push({ field: 'Event Start Date', operator: 'GREATER_AND_EQUAL', value: req.query.after });
+        if (
+            isDefaultQuery &&
+            !forceRefresh &&
+            dashboardEventsCache.timestamp > 0 &&
+            now - dashboardEventsCache.timestamp < DASHBOARD_EVENTS_CACHE_TTL_MS
+        ) {
+            return res.json({ success: true, cached: true, events: dashboardEventsCache.events });
         }
-        if (req.query.before) {
-            searchFields.push({ field: 'Event Start Date', operator: 'LESS_AND_EQUAL', value: req.query.before });
-        }
-        if (searchFields.length === 0) {
-            searchFields.push({ field: 'Event Start Date', operator: 'GREATER_THAN', value: '1970-01-01' });
-        }
 
-        let currentPage = 0;
-        let totalPages = 1;
-        let rawResults = [];
+        const runFetch = async () => {
+            const auth = getNeonAuth();
+            const apiBase = getNeonApiUrl();
 
-        while (currentPage < totalPages) {
-            const response = await fetch(`${apiBase}/events/search`, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Basic ${auth}`,
-                    'NEON-API-VERSION': '2.11',
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    searchFields,
-                    outputFields: [
-                        'Event ID',
-                        'Event Name',
-                        'Event Start Date',
-                        'Event End Date',
-                        'Event Capacity',
-                        'Event Category Name',
-                        'Event Registration Attendee Count',
-                        'Registrants',
-                        'Marked Attended'
-                    ],
-                    pagination: {
-                        currentPage,
-                        pageSize: 200,
-                        sortColumn: 'Event Start Date',
-                        sortDirection: 'DESC'
-                    }
-                })
-            });
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`Neon API Error: HTTP ${response.status} - ${errorText}`);
+            const searchFields = [];
+            if (req.query.after) {
+                searchFields.push({ field: 'Event Start Date', operator: 'GREATER_AND_EQUAL', value: req.query.after });
+            }
+            if (req.query.before) {
+                searchFields.push({ field: 'Event Start Date', operator: 'LESS_AND_EQUAL', value: req.query.before });
+            }
+            if (searchFields.length === 0) {
+                searchFields.push({ field: 'Event Start Date', operator: 'GREATER_THAN', value: '1970-01-01' });
             }
 
-            const data = await response.json();
-            rawResults = rawResults.concat(data.searchResults || []);
-            totalPages = data.pagination ? data.pagination.totalPages : 1;
-            currentPage++;
-            if (currentPage >= 10) break;
+            let currentPage = 0;
+            let totalPages = 1;
+            let rawResults = [];
+
+            while (currentPage < totalPages) {
+                const response = await fetch(`${apiBase}/events/search`, {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Basic ${auth}`,
+                        'NEON-API-VERSION': '2.11',
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        searchFields,
+                        outputFields: [
+                            'Event ID',
+                            'Event Name',
+                            'Event Start Date',
+                            'Event End Date',
+                            'Event Capacity',
+                            'Event Category Name',
+                            'Event Registration Attendee Count',
+                            'Registrants',
+                            'Marked Attended'
+                        ],
+                        pagination: {
+                            currentPage,
+                            pageSize: 200,
+                            sortColumn: 'Event Start Date',
+                            sortDirection: 'DESC'
+                        }
+                    })
+                });
+
+                if (!response.ok) {
+                    const errorText = await response.text();
+                    throw new Error(`Neon API Error: HTTP ${response.status} - ${errorText}`);
+                }
+
+                const data = await response.json();
+                rawResults = rawResults.concat(data.searchResults || []);
+                totalPages = data.pagination ? data.pagination.totalPages : 1;
+                currentPage++;
+                if (currentPage >= 10) break;
+            }
+
+            const events = rawResults.map(item => ({
+                'Event ID': item['Event ID'] || '',
+                'Event Name': item['Event Name'] || 'Untitled Event',
+                'Event Date': item['Event Start Date'] || '',
+                'Event End Date': item['Event End Date'] || '',
+                'Category': item['Event Category Name'] || '',
+                'Capacity': item['Event Capacity'] ? parseInt(item['Event Capacity']) : null,
+                'Registrants': parseInt(item['Registrants'] || item['Event Registration Attendee Count'] || '0', 10),
+                'Attended': parseInt(item['Marked Attended'] || '0', 10)
+            }));
+
+            if (isDefaultQuery) {
+                dashboardEventsCache = { timestamp: Date.now(), events };
+            }
+            console.log(`✅ [Events API] Fetched ${events.length} events.`);
+            return events;
+        };
+
+        let events;
+        if (isDefaultQuery) {
+            if (!dashboardEventsInFlight) {
+                dashboardEventsInFlight = runFetch().finally(() => {
+                    dashboardEventsInFlight = null;
+                });
+            }
+            events = await dashboardEventsInFlight;
+        } else {
+            events = await runFetch();
         }
 
-        const events = rawResults.map(item => ({
-            'Event ID': item['Event ID'] || '',
-            'Event Name': item['Event Name'] || 'Untitled Event',
-            'Event Date': item['Event Start Date'] || '',
-            'Event End Date': item['Event End Date'] || '',
-            'Category': item['Event Category Name'] || '',
-            'Capacity': item['Event Capacity'] ? parseInt(item['Event Capacity']) : null,
-            'Registrants': parseInt(item['Registrants'] || item['Event Registration Attendee Count'] || '0', 10),
-            'Attended': parseInt(item['Marked Attended'] || '0', 10)
-        }));
-
-        console.log(`✅ [Events API] Fetched ${events.length} events.`);
-        res.json({ success: true, events });
+        res.json({ success: true, cached: false, events });
     } catch (err) {
         console.error('❌ [Events API] Error:', err.message);
         res.status(500).json({ success: false, message: err.message });
@@ -1769,6 +1805,10 @@ app.get('/api/events', async (req, res) => {
 });
 
 // API: Fetch Activities (Real or Mock)
+const DASHBOARD_ACTIVITIES_CACHE_TTL_MS = 5 * 60 * 1000;
+let dashboardActivitiesCache = { timestamp: 0, searchResults: [] };
+let dashboardActivitiesInFlight = null;
+
 app.get('/api/activities', async (req, res) => {
     const isMock = req.query.mock === 'true' || !process.env.NEON_ORG_ID || !process.env.NEON_API_KEY;
     const reportType = req.query.report || 'all';
@@ -1810,133 +1850,176 @@ app.get('/api/activities', async (req, res) => {
     }
 
     try {
-        const auth = getNeonAuth();
-        const apiBase = getNeonApiUrl();
-        const searchFields = [];
+        const isDefaultQuery = !req.query.status && !req.query.priority && reportType === 'all';
+        const forceRefresh = req.query.refresh === 'true';
+        const now = Date.now();
 
-        if (req.query.status) {
-            searchFields.push({
-                field: 'Activity Status',
-                operator: 'EQUAL',
-                value: req.query.status
-            });
-        }
-        if (req.query.priority) {
-            searchFields.push({
-                field: 'Activity Priority',
-                operator: 'EQUAL',
-                value: req.query.priority
-            });
-        }
-
-        if (reportType === 'staff-activity') {
-            searchFields.push({
-                field: 'Activity Solicitation Method',
-                operator: 'NOT_EQUAL',
-                value: 'Check-In'
-            });
-        } else {
-            if (searchFields.length === 0) {
-                searchFields.push({
-                    field: 'Activity Start Date',
-                    operator: 'GREATER_THAN',
-                    value: '1970-01-01'
-                });
-            }
-        }
-
-        let currentPage = 0;
-        let totalPages = 1;
-        let rawResults = [];
-
-        while (currentPage < totalPages) {
-            const body = {
-                searchFields,
-                outputFields: [
-                    'Activity ID',
-                    'Activity Subject',
-                    'Activity Start Date',
-                    'Activity Status',
-                    'Activity Priority',
-                    'Activity System User',
-                    'Activity Contact Account ID',
-                    'Account Name',
-                    'Activity Solicitation Method',
-                    'Activity Note'
-                ],
+        if (
+            isDefaultQuery &&
+            !forceRefresh &&
+            dashboardActivitiesCache.timestamp > 0 &&
+            now - dashboardActivitiesCache.timestamp < DASHBOARD_ACTIVITIES_CACHE_TTL_MS
+        ) {
+            return res.json({
+                searchResults: dashboardActivitiesCache.searchResults,
                 pagination: {
-                    currentPage,
-                    pageSize: 200,
-                    sortColumn: 'Activity Start Date',
-                    sortDirection: 'DESC'
-                }
-            };
-
-            await sleep(1100);
-            let attempts = 3;
-            let response;
-            while (attempts > 0) {
-                response = await fetch(`${apiBase}/activities/search`, {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': `Basic ${auth}`,
-                        'NEON-API-VERSION': '2.11',
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify(body)
-                });
-
-                if (response.status === 429) {
-                    attempts--;
-                    const backoff = 2000 * (3 - attempts);
-                    console.warn(`⚠️ [Activities API] Rate limited, retrying in ${backoff}ms (${attempts} attempts left)`);
-                    await sleep(backoff);
-                    continue;
-                }
-                break;
-            }
-
-            if (!response.ok) {
-                const errorText = await response.text();
-                throw new Error(`Neon API Error: HTTP ${response.status} - ${errorText}`);
-            }
-
-            const data = await response.json();
-            rawResults = rawResults.concat(data.searchResults || []);
-            totalPages = data.pagination ? data.pagination.totalPages : 1;
-            currentPage++;
-            if (currentPage >= 15) break;
+                    currentPage: 0,
+                    pageSize: 100,
+                    totalResults: dashboardActivitiesCache.searchResults.length,
+                    totalPages: 1
+                },
+                cached: true,
+                mock: false
+            });
         }
 
-        let searchResults = rawResults.map(item => ({
-            'Activity ID': item['Activity ID'] || '',
-            'Activity Subject': item['Activity Subject'] || 'Untitled Activity',
-            'Activity Date': item['Activity Start Date'] || '',
-            'Status': item['Activity Status'] || 'Pending',
-            'Priority': item['Activity Priority'] || 'Normal',
-            'Activity Type': item['Activity Solicitation Method'] || 'Activity',
-            'Client ID': item['Activity Contact Account ID'] || '',
-            'Client Name': item['Account Name'] || '',
-            'Created By': item['Activity System User'] || '',
-            'Activity Note': item['Activity Note'] || ''
-        }));
+        const runFetch = async () => {
+            const auth = getNeonAuth();
+            const apiBase = getNeonApiUrl();
+            const searchFields = [];
 
-        // Always exclude Store Self-Checkout, App Feedback, and Funnel Stage Change audit logs from activities reports
-        searchResults = searchResults.filter(item => {
-            const subj = (item['Activity Subject'] || '').trim().toLowerCase();
-            return (
-                !subj.startsWith('store self-checkout') &&
-                !subj.includes('store self-checkout') &&
-                !subj.startsWith('app feedback') &&
-                !subj.startsWith('funnel stage change')
-            );
-        });
+            if (req.query.status) {
+                searchFields.push({
+                    field: 'Activity Status',
+                    operator: 'EQUAL',
+                    value: req.query.status
+                });
+            }
+            if (req.query.priority) {
+                searchFields.push({
+                    field: 'Activity Priority',
+                    operator: 'EQUAL',
+                    value: req.query.priority
+                });
+            }
 
-        if (reportType === 'staff-activity') {
-            searchResults = searchResults.filter(item => {
-                const subject = item['Activity Subject'] || '';
-                return !subject.toLowerCase().includes('check-in');
+            if (reportType === 'staff-activity') {
+                searchFields.push({
+                    field: 'Activity Solicitation Method',
+                    operator: 'NOT_EQUAL',
+                    value: 'Check-In'
+                });
+            } else {
+                if (searchFields.length === 0) {
+                    searchFields.push({
+                        field: 'Activity Start Date',
+                        operator: 'GREATER_THAN',
+                        value: '1970-01-01'
+                    });
+                }
+            }
+
+            let currentPage = 0;
+            let totalPages = 1;
+            let rawResults = [];
+
+            while (currentPage < totalPages) {
+                const body = {
+                    searchFields,
+                    outputFields: [
+                        'Activity ID',
+                        'Activity Subject',
+                        'Activity Start Date',
+                        'Activity Status',
+                        'Activity Priority',
+                        'Activity System User',
+                        'Activity Contact Account ID',
+                        'Account Name',
+                        'Activity Solicitation Method',
+                        'Activity Note'
+                    ],
+                    pagination: {
+                        currentPage,
+                        pageSize: 200,
+                        sortColumn: 'Activity Start Date',
+                        sortDirection: 'DESC'
+                    }
+                };
+
+                await sleep(1100);
+                let attempts = 3;
+                let response;
+                while (attempts > 0) {
+                    response = await fetch(`${apiBase}/activities/search`, {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': `Basic ${auth}`,
+                            'NEON-API-VERSION': '2.11',
+                            'Content-Type': 'application/json'
+                        },
+                        body: JSON.stringify(body)
+                    });
+
+                    if (response.status === 429) {
+                        attempts--;
+                        const backoff = 2000 * (3 - attempts);
+                        console.warn(`⚠️ [Activities API] Rate limited, retrying in ${backoff}ms (${attempts} attempts left)`);
+                        await sleep(backoff);
+                        continue;
+                    }
+                    break;
+                }
+
+                if (!response.ok) {
+                    const errorText = await response.text();
+                    throw new Error(`Neon API Error: HTTP ${response.status} - ${errorText}`);
+                }
+
+                const data = await response.json();
+                rawResults = rawResults.concat(data.searchResults || []);
+                totalPages = data.pagination ? data.pagination.totalPages : 1;
+                currentPage++;
+                if (currentPage >= 15) break;
+            }
+
+            let results = rawResults.map(item => ({
+                'Activity ID': item['Activity ID'] || '',
+                'Activity Subject': item['Activity Subject'] || 'Untitled Activity',
+                'Activity Date': item['Activity Start Date'] || '',
+                'Status': item['Activity Status'] || 'Pending',
+                'Priority': item['Activity Priority'] || 'Normal',
+                'Activity Type': item['Activity Solicitation Method'] || 'Activity',
+                'Client ID': item['Activity Contact Account ID'] || '',
+                'Client Name': item['Account Name'] || '',
+                'Created By': item['Activity System User'] || '',
+                'Activity Note': item['Activity Note'] || ''
+            }));
+
+            // Always exclude Store Self-Checkout, App Feedback, Funnel Stage Change, and SM Invoice audit logs
+            results = results.filter(item => {
+                const subj = (item['Activity Subject'] || '').trim().toLowerCase();
+                return (
+                    !subj.startsWith('store self-checkout') &&
+                    !subj.includes('store self-checkout') &&
+                    !subj.startsWith('app feedback') &&
+                    !subj.startsWith('funnel stage change') &&
+                    !subj.startsWith('sm invoice')
+                );
             });
+
+            if (reportType === 'staff-activity') {
+                results = results.filter(item => {
+                    const subject = item['Activity Subject'] || '';
+                    return !subject.toLowerCase().includes('check-in');
+                });
+            }
+
+            if (isDefaultQuery) {
+                dashboardActivitiesCache = { timestamp: Date.now(), searchResults: results };
+            }
+            return results;
+        };
+
+        let searchResults;
+        if (isDefaultQuery) {
+            if (!dashboardActivitiesInFlight) {
+                dashboardActivitiesInFlight = runFetch().finally(() => {
+                    dashboardActivitiesInFlight = null;
+                });
+            }
+            searchResults = await dashboardActivitiesInFlight;
+        } else {
+            searchResults = await runFetch();
         }
 
         res.json({
@@ -1947,6 +2030,7 @@ app.get('/api/activities', async (req, res) => {
                 totalResults: searchResults.length,
                 totalPages: 1
             },
+            cached: false,
             mock: false
         });
     } catch (err) {
@@ -4634,6 +4718,7 @@ app.post('/api/secret-bubble/disconnect', async (req, res) => {
 // ============================================================================
 const OUTREACH_EVENTS_CACHE_TTL_MS = 5 * 60 * 1000;
 let outreachEventsCache = { timestamp: 0, events: [] };
+let outreachEventsInFlight = null;
 const outreachEventRegistrationsCache = new Map(); // eventId -> { timestamp, eventId, totalRegistrants, attendedCount, registrants }
 
 function isCanceledRegistrationStatus(status) {
@@ -4651,56 +4736,65 @@ app.get('/api/outreach/events', async (req, res) => {
             return res.json({ success: true, cached: true, events: outreachEventsCache.events });
         }
 
-        const apiBase = getNeonApiUrl();
-        const allEvents = [];
-        let currentPage = 0;
-        let totalPages = 1;
+        if (!outreachEventsInFlight) {
+            outreachEventsInFlight = (async () => {
+                const apiBase = getNeonApiUrl();
+                const allEvents = [];
+                let currentPage = 0;
+                let totalPages = 1;
 
-        while (currentPage < totalPages && currentPage < 20) {
-            if (currentPage > 0) await sleep(220);
-            const evRes = await neonFetchWithRetry(
-                `${apiBase}/events?pageSize=200&currentPage=${currentPage}`,
-                { method: 'GET' }
-            );
-            if (!evRes.ok) {
-                const errText = await evRes.text();
-                throw new Error(`Neon events fetch failed: HTTP ${evRes.status} - ${errText}`);
-            }
-            const data = await evRes.json();
-            const list = Array.isArray(data.events) ? data.events : [];
-            allEvents.push(...list);
-            totalPages = data.pagination?.totalPages ?? 1;
-            currentPage++;
+                while (currentPage < totalPages && currentPage < 20) {
+                    if (currentPage > 0) await sleep(220);
+                    const evRes = await neonFetchWithRetry(
+                        `${apiBase}/events?pageSize=200&currentPage=${currentPage}`,
+                        { method: 'GET' }
+                    );
+                    if (!evRes.ok) {
+                        const errText = await evRes.text();
+                        throw new Error(`Neon events fetch failed: HTTP ${evRes.status} - ${errText}`);
+                    }
+                    const data = await evRes.json();
+                    const list = Array.isArray(data.events) ? data.events : [];
+                    allEvents.push(...list);
+                    totalPages = data.pagination?.totalPages ?? 1;
+                    currentPage++;
+                }
+
+                const normalized = allEvents
+                    .map((ev) => {
+                        const startIso = parseFlexibleDateToISO(ev.startDate || ev.eventDates?.startDate);
+                        const endIso = parseFlexibleDateToISO(ev.endDate || ev.eventDates?.endDate);
+                        return {
+                            id: String(ev.id || '').trim(),
+                            name: String(ev.name || `Event #${ev.id}`).trim(),
+                            startDate: startIso,
+                            startDateFormatted: startIso ? formatISOToMMDDYY(startIso) : '',
+                            endDate: endIso,
+                            archived: Boolean(ev.archived),
+                            publishEvent: ev.publishEvent !== false,
+                            category: String(ev.category?.name || ev.category || '').trim()
+                        };
+                    })
+                    .filter((ev) => ev.id && ev.name)
+                    .sort((a, b) => {
+                        if (a.archived !== b.archived) return a.archived ? 1 : -1;
+                        if (a.startDate && b.startDate && a.startDate !== b.startDate) {
+                            return b.startDate.localeCompare(a.startDate);
+                        }
+                        if (a.startDate && !b.startDate) return -1;
+                        if (!a.startDate && b.startDate) return 1;
+                        return a.name.localeCompare(b.name);
+                    });
+
+                outreachEventsCache = { timestamp: Date.now(), events: normalized };
+                console.log(`✅ [Outreach Events API] Loaded ${normalized.length} Neon events.`);
+                return normalized;
+            })().finally(() => {
+                outreachEventsInFlight = null;
+            });
         }
 
-        const normalized = allEvents
-            .map((ev) => {
-                const startIso = parseFlexibleDateToISO(ev.startDate || ev.eventDates?.startDate);
-                const endIso = parseFlexibleDateToISO(ev.endDate || ev.eventDates?.endDate);
-                return {
-                    id: String(ev.id || '').trim(),
-                    name: String(ev.name || `Event #${ev.id}`).trim(),
-                    startDate: startIso,
-                    startDateFormatted: startIso ? formatISOToMMDDYY(startIso) : '',
-                    endDate: endIso,
-                    archived: Boolean(ev.archived),
-                    publishEvent: ev.publishEvent !== false,
-                    category: String(ev.category?.name || ev.category || '').trim()
-                };
-            })
-            .filter((ev) => ev.id && ev.name)
-            .sort((a, b) => {
-                if (a.archived !== b.archived) return a.archived ? 1 : -1;
-                if (a.startDate && b.startDate && a.startDate !== b.startDate) {
-                    return b.startDate.localeCompare(a.startDate);
-                }
-                if (a.startDate && !b.startDate) return -1;
-                if (!a.startDate && b.startDate) return 1;
-                return a.name.localeCompare(b.name);
-            });
-
-        outreachEventsCache = { timestamp: Date.now(), events: normalized };
-        console.log(`✅ [Outreach Events API] Loaded ${normalized.length} Neon events.`);
+        const normalized = await outreachEventsInFlight;
         res.json({ success: true, cached: false, events: normalized });
     } catch (err) {
         console.error('❌ [Outreach Events API] GET /api/outreach/events error:', err.message);
@@ -7555,6 +7649,9 @@ let invoiceCatalogCache = {
     data: null
 };
 
+let invoicesListInFlight = null;
+let invoiceCatalogInFlight = null;
+
 const payingInvoiceLocks = new Set();
 
 function loadFallbackInvoices() {
@@ -7616,114 +7713,121 @@ async function fetchInvoiceCatalogData(forceRefresh = false) {
     ) {
         return invoiceCatalogCache.data;
     }
+    if (invoiceCatalogInFlight) {
+        return invoiceCatalogInFlight;
+    }
 
-    const apiBase = getNeonApiUrl();
-    const [levelsRes, termsPage0Res, processorRes] = await Promise.all([
-        neonFetchWithRetry(`${apiBase}/memberships/levels?status=ACTIVE`, { method: 'GET' }),
-        neonFetchWithRetry(`${apiBase}/memberships/terms?pageSize=100&currentPage=0`, { method: 'GET' }),
-        neonFetchWithRetry(`${apiBase}/payments/processorSettings`, { method: 'GET' })
-    ]);
+    invoiceCatalogInFlight = (async () => {
+        const apiBase = getNeonApiUrl();
+        const [levelsRes, termsPage0Res, processorRes] = await Promise.all([
+            neonFetchWithRetry(`${apiBase}/memberships/levels?status=ACTIVE`, { method: 'GET' }),
+            neonFetchWithRetry(`${apiBase}/memberships/terms?pageSize=100&currentPage=0`, { method: 'GET' }),
+            neonFetchWithRetry(`${apiBase}/payments/processorSettings`, { method: 'GET' })
+        ]);
 
-    const levelsData = levelsRes.ok ? await levelsRes.json().catch(() => ({})) : {};
-    const termsPage0 = termsPage0Res.ok ? await termsPage0Res.json().catch(() => ({})) : {};
-    const processorSettings = processorRes.ok ? await processorRes.json().catch(() => ({})) : {};
+        const levelsData = levelsRes.ok ? await levelsRes.json().catch(() => ({})) : {};
+        const termsPage0 = termsPage0Res.ok ? await termsPage0Res.json().catch(() => ({})) : {};
+        const processorSettings = processorRes.ok ? await processorRes.json().catch(() => ({})) : {};
 
-    const levels = Array.isArray(levelsData.membershipLevels) ? levelsData.membershipLevels : [];
-    const terms = Array.isArray(termsPage0.membershipTerms) ? [...termsPage0.membershipTerms] : [];
+        const levels = Array.isArray(levelsData.membershipLevels) ? levelsData.membershipLevels : [];
+        const terms = Array.isArray(termsPage0.membershipTerms) ? [...termsPage0.membershipTerms] : [];
 
-    const totalTermPages = Number(termsPage0?.pagination?.totalPages || 1);
-    for (let page = 1; page < Math.min(totalTermPages, 5); page++) {
-        const nextRes = await neonFetchWithRetry(
-            `${apiBase}/memberships/terms?pageSize=100&currentPage=${page}`,
-            { method: 'GET' }
-        );
-        if (nextRes.ok) {
-            const nextData = await nextRes.json().catch(() => ({}));
-            if (Array.isArray(nextData.membershipTerms)) {
-                terms.push(...nextData.membershipTerms);
+        const totalTermPages = Number(termsPage0?.pagination?.totalPages || 1);
+        for (let page = 1; page < Math.min(totalTermPages, 5); page++) {
+            const nextRes = await neonFetchWithRetry(
+                `${apiBase}/memberships/terms?pageSize=100&currentPage=${page}`,
+                { method: 'GET' }
+            );
+            if (nextRes.ok) {
+                const nextData = await nextRes.json().catch(() => ({}));
+                if (Array.isArray(nextData.membershipTerms)) {
+                    terms.push(...nextData.membershipTerms);
+                }
             }
         }
-    }
 
-    // Group terms by levelId; if a level has multiple distinct JOIN variants (like Locker Rental sizes),
-    // expose each distinct variant paired with its RENEW sibling.
-    const termsByLevel = new Map();
-    for (const t of terms) {
-        const lvlId = String(t.membershipLevel?.id || '').trim();
-        if (!lvlId) continue;
-        if (!termsByLevel.has(lvlId)) termsByLevel.set(lvlId, []);
-        termsByLevel.get(lvlId).push(t);
-    }
+        const termsByLevel = new Map();
+        for (const t of terms) {
+            const lvlId = String(t.membershipLevel?.id || '').trim();
+            if (!lvlId) continue;
+            if (!termsByLevel.has(lvlId)) termsByLevel.set(lvlId, []);
+            termsByLevel.get(lvlId).push(t);
+        }
 
-    const tiers = [];
-    for (const lvl of levels) {
-        const lvlId = String(lvl.id || '').trim();
-        const lvlName = String(lvl.description || lvl.name || '').trim();
-        if (!lvlId || !lvlName) continue;
+        const tiers = [];
+        for (const lvl of levels) {
+            const lvlId = String(lvl.id || '').trim();
+            const lvlName = String(lvl.description || lvl.name || '').trim();
+            if (!lvlId || !lvlName) continue;
 
-        const lvlTerms = termsByLevel.get(lvlId) || [];
-        const joinTerms = lvlTerms.filter((t) => String(t.type || '').toUpperCase() === 'JOIN');
-        const renewTerms = lvlTerms.filter((t) => String(t.type || '').toUpperCase() === 'RENEW');
+            const lvlTerms = termsByLevel.get(lvlId) || [];
+            const joinTerms = lvlTerms.filter((t) => String(t.type || '').toUpperCase() === 'JOIN');
+            const renewTerms = lvlTerms.filter((t) => String(t.type || '').toUpperCase() === 'RENEW');
 
-        if (joinTerms.length <= 1) {
-            const primaryJoin = joinTerms[0] || lvlTerms[0];
-            const primaryRenew = renewTerms[0] || primaryJoin;
-            if (!primaryJoin) continue;
-            tiers.push({
-                key: `${lvlId}:${primaryJoin.id}`,
-                levelId: lvlId,
-                levelName: lvlName,
-                displayName: lvlName,
-                joinTermId: String(primaryJoin.id),
-                renewTermId: String(primaryRenew.id),
-                defaultMonthlyPriceCents: Math.round(Number(primaryJoin.fee || 0) * 100),
-                duration: Number(primaryJoin.duration || 1),
-                unit: String(primaryJoin.unit || 'MONTH').toUpperCase()
-            });
-        } else {
-            for (const jt of joinTerms) {
-                const baseLabel = String(jt.display || lvlName)
-                    .replace(/\s*\(join\)\s*/i, '')
-                    .trim();
-                const matchingRenew =
-                    renewTerms.find((rt) =>
-                        String(rt.display || '')
-                            .toLowerCase()
-                            .includes(baseLabel.toLowerCase().split(' ')[0])
-                    ) ||
-                    renewTerms[0] ||
-                    jt;
+            if (joinTerms.length <= 1) {
+                const primaryJoin = joinTerms[0] || lvlTerms[0];
+                const primaryRenew = renewTerms[0] || primaryJoin;
+                if (!primaryJoin) continue;
                 tiers.push({
-                    key: `${lvlId}:${jt.id}`,
+                    key: `${lvlId}:${primaryJoin.id}`,
                     levelId: lvlId,
                     levelName: lvlName,
-                    displayName: `${lvlName} — ${baseLabel}`,
-                    joinTermId: String(jt.id),
-                    renewTermId: String(matchingRenew.id),
-                    defaultMonthlyPriceCents: Math.round(Number(jt.fee || 0) * 100),
-                    duration: Number(jt.duration || 1),
-                    unit: String(jt.unit || 'MONTH').toUpperCase()
+                    displayName: lvlName,
+                    joinTermId: String(primaryJoin.id),
+                    renewTermId: String(primaryRenew.id),
+                    defaultMonthlyPriceCents: Math.round(Number(primaryJoin.fee || 0) * 100),
+                    duration: Number(primaryJoin.duration || 1),
+                    unit: String(primaryJoin.unit || 'MONTH').toUpperCase()
                 });
+            } else {
+                for (const jt of joinTerms) {
+                    const baseLabel = String(jt.display || lvlName)
+                        .replace(/\s*\(join\)\s*/i, '')
+                        .trim();
+                    const matchingRenew =
+                        renewTerms.find((rt) =>
+                            String(rt.display || '')
+                                .toLowerCase()
+                                .includes(baseLabel.toLowerCase().split(' ')[0])
+                        ) ||
+                        renewTerms[0] ||
+                        jt;
+                    tiers.push({
+                        key: `${lvlId}:${jt.id}`,
+                        levelId: lvlId,
+                        levelName: lvlName,
+                        displayName: `${lvlName} — ${baseLabel}`,
+                        joinTermId: String(jt.id),
+                        renewTermId: String(matchingRenew.id),
+                        defaultMonthlyPriceCents: Math.round(Number(jt.fee || 0) * 100),
+                        duration: Number(jt.duration || 1),
+                        unit: String(jt.unit || 'MONTH').toUpperCase()
+                    });
+                }
             }
         }
-    }
 
-    tiers.sort((a, b) => {
-        const pa = getTierSortPriority(a.levelName);
-        const pb = getTierSortPriority(b.levelName);
-        if (pa !== pb) return pa - pb;
-        return a.displayName.localeCompare(b.displayName);
+        tiers.sort((a, b) => {
+            const pa = getTierSortPriority(a.levelName);
+            const pb = getTierSortPriority(b.levelName);
+            if (pa !== pb) return pa - pb;
+            return a.displayName.localeCompare(b.displayName);
+        });
+
+        const data = {
+            tiers,
+            processorSettings,
+            paymentConfig: getInvoicePaymentConfig(processorSettings),
+            fetchedAt: new Date().toISOString()
+        };
+
+        invoiceCatalogCache = { timestamp: Date.now(), data };
+        return data;
+    })().finally(() => {
+        invoiceCatalogInFlight = null;
     });
 
-    const data = {
-        tiers,
-        processorSettings,
-        paymentConfig: getInvoicePaymentConfig(processorSettings),
-        fetchedAt: new Date().toISOString()
-    };
-
-    invoiceCatalogCache = { timestamp: now, data };
-    return data;
+    return invoiceCatalogInFlight;
 }
 
 async function fetchAllInvoices(forceRefresh = false) {
@@ -7735,51 +7839,60 @@ async function fetchAllInvoices(forceRefresh = false) {
     ) {
         return { items: invoicesCache.items, cached: true };
     }
+    if (invoicesListInFlight) {
+        return invoicesListInFlight;
+    }
 
-    const neonItems = [];
-    if (process.env.NEON_ORG_ID && process.env.NEON_API_KEY) {
-        try {
-            const rows = await fetchPaginatedNeonSearch(
-                '/activities/search',
-                [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'SM Invoice' }],
-                [
-                    'Activity ID',
-                    'Activity Subject',
-                    'Activity Start Date',
-                    'Activity Status',
-                    'Activity Contact Account ID',
-                    'Account Name',
-                    'Activity Note'
-                ],
-                { pageSize: 200, maxPages: 10, delayMs: 80 }
-            );
-            for (const row of rows) {
-                const parsed = parseInvoiceFromActivity(row);
-                if (parsed && parsed.id) {
-                    neonItems.push(parsed);
+    invoicesListInFlight = (async () => {
+        const neonItems = [];
+        if (process.env.NEON_ORG_ID && process.env.NEON_API_KEY) {
+            try {
+                const rows = await fetchPaginatedNeonSearch(
+                    '/activities/search',
+                    [{ field: 'Activity Subject', operator: 'CONTAIN', value: 'SM Invoice' }],
+                    [
+                        'Activity ID',
+                        'Activity Subject',
+                        'Activity Start Date',
+                        'Activity Status',
+                        'Activity Contact Account ID',
+                        'Account Name',
+                        'Activity Note'
+                    ],
+                    { pageSize: 200, maxPages: 10, delayMs: 80 }
+                );
+                for (const row of rows) {
+                    const parsed = parseInvoiceFromActivity(row);
+                    if (parsed && parsed.id) {
+                        neonItems.push(parsed);
+                    }
                 }
+            } catch (err) {
+                console.warn('⚠️ [Invoices API] Neon search error:', err.message);
             }
-        } catch (err) {
-            console.warn('⚠️ [Invoices API] Neon search error:', err.message);
         }
-    }
 
-    const fallbackItems = loadFallbackInvoices();
-    const byId = new Map();
-    for (const item of [...neonItems, ...fallbackItems]) {
-        if (item && item.id && !byId.has(item.id)) {
-            byId.set(item.id, item);
+        const fallbackItems = loadFallbackInvoices();
+        const byId = new Map();
+        for (const item of [...neonItems, ...fallbackItems]) {
+            if (item && item.id && !byId.has(item.id)) {
+                byId.set(item.id, item);
+            }
         }
-    }
 
-    const merged = Array.from(byId.values()).sort((a, b) => {
-        const ta = new Date(a.createdAt || 0).getTime();
-        const tb = new Date(b.createdAt || 0).getTime();
-        return tb - ta;
+        const merged = Array.from(byId.values()).sort((a, b) => {
+            const ta = new Date(a.createdAt || 0).getTime();
+            const tb = new Date(b.createdAt || 0).getTime();
+            return tb - ta;
+        });
+
+        invoicesCache = { timestamp: Date.now(), items: merged };
+        return { items: merged, cached: false };
+    })().finally(() => {
+        invoicesListInFlight = null;
     });
 
-    invoicesCache = { timestamp: now, items: merged };
-    return { items: merged, cached: false };
+    return invoicesListInFlight;
 }
 
 async function fetchSingleInvoiceAuthoritative(invoiceId) {
