@@ -2583,6 +2583,7 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         photoAlbumUrl: indexField('Photo Album URL'),
         staffNotes: indexField('Staff Notes'),
         minor: indexField('Minor'),
+        pointOfContact: indexField('Point of Contact'),
         specialInterests: indexField('Special Interests'),
         interests: indexField('Interests'),
         customInterests: indexField('Custom Interests'),
@@ -2607,7 +2608,8 @@ async function getRetentionFieldMeta(forceRefresh = false) {
         `[Retention API] Discovered Neon custom fields: Verified=${meta.verified?.id || 'MISSING'}, ` +
         `Funnel Stage=${meta.funnelStage?.id || 'MISSING'}, Lead Status=${meta.leadStatus?.id || 'MISSING'}, ` +
         `Outreach Cooldown Until=${meta.outreachCooldownUntil?.id || 'MISSING'}, ` +
-        `Photo Album URL=${meta.photoAlbumUrl?.id || 'MISSING'}, Staff Notes=${meta.staffNotes?.id || 'MISSING'}`
+        `Photo Album URL=${meta.photoAlbumUrl?.id || 'MISSING'}, Staff Notes=${meta.staffNotes?.id || 'MISSING'}, ` +
+        `Point of Contact=${meta.pointOfContact?.id || 'MISSING'}`
     );
 
     return meta;
@@ -2685,6 +2687,7 @@ function toClientParticipant(rec) {
         pinnedNote: rec.pinnedNote || '',
         minor: rec.minor || '',
         isMinor: rec.minor === 'Yes',
+        pointOfContact: rec.pointOfContact || '',
         specialInterests: rec.specialInterests || [],
         interests: rec.interests,
         customInterests: rec.customInterests || '',
@@ -2878,6 +2881,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     if (meta.photoAlbumUrl?.id) accountOutputFields.push(Number(meta.photoAlbumUrl.id));
     if (meta.staffNotes?.id) accountOutputFields.push(Number(meta.staffNotes.id));
     if (meta.minor?.id) accountOutputFields.push(Number(meta.minor.id));
+    if (meta.pointOfContact?.id) accountOutputFields.push(Number(meta.pointOfContact.id));
     if (meta.specialInterests?.id) accountOutputFields.push(Number(meta.specialInterests.id));
     if (meta.interests?.id) accountOutputFields.push(Number(meta.interests.id));
     if (meta.customInterests?.id) accountOutputFields.push(Number(meta.customInterests.id));
@@ -2997,6 +3001,8 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
     const photoKey = meta.photoAlbumUrl?.displayName || 'Photo Album URL';
     const staffNotesKey = meta.staffNotes?.displayName || 'Staff Notes';
     const minorKey = meta.minor?.displayName || 'Minor';
+    const pointOfContactKey = meta.pointOfContact?.displayName || 'Point of Contact';
+    const pointOfContactFallbackKey = meta.pointOfContact?.name || 'Point of Contact';
     const specialInterestsKey = meta.specialInterests?.displayName || 'Special Interests';
     const interestsKey = meta.interests?.displayName || 'Interests';
     const customInterestsKey = meta.customInterests?.displayName || 'Custom Interests';
@@ -3027,6 +3033,11 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
         const staffNotes = String(acc[staffNotesKey] || '').trim();
         const pinnedNote = String(acc['Pinned Note'] || '').trim();
         const minor = normalizeMinorStatus(acc[minorKey]);
+        const rawPoc =
+            acc[pointOfContactKey] !== undefined
+                ? acc[pointOfContactKey]
+                : acc[pointOfContactFallbackKey];
+        const pointOfContact = String(rawPoc || '').trim();
 
         const firstName = String(acc['First Name'] || '').trim();
         const lastName = String(acc['Last Name'] || '').trim();
@@ -3104,6 +3115,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             staffNotes,
             pinnedNote,
             minor,
+            pointOfContact,
             specialInterests,
             interests,
             customInterests,
@@ -3144,6 +3156,7 @@ async function buildRetentionReportsCache(forceFieldMeta = false) {
             photoAlbumUrl: meta.photoAlbumUrl ? { id: meta.photoAlbumUrl.id, name: meta.photoAlbumUrl.name } : null,
             staffNotes: meta.staffNotes ? { id: meta.staffNotes.id, name: meta.staffNotes.name } : null,
             minor: meta.minor ? { id: meta.minor.id, name: meta.minor.name, options: meta.minor.options } : null,
+            pointOfContact: meta.pointOfContact ? { id: meta.pointOfContact.id, name: meta.pointOfContact.name, options: meta.pointOfContact.options } : null,
             specialInterests: meta.specialInterests ? { id: meta.specialInterests.id, name: meta.specialInterests.name, options: meta.specialInterests.options } : null,
             interests: meta.interests ? { id: meta.interests.id, name: meta.interests.name, options: meta.interests.options } : null,
             customInterests: meta.customInterests ? { id: meta.customInterests.id, name: meta.customInterests.name } : null,
@@ -3188,6 +3201,7 @@ app.get('/api/retention-reports/fields', async (req, res) => {
                 photoAlbumUrl: meta.photoAlbumUrl,
                 staffNotes: meta.staffNotes,
                 minor: meta.minor,
+                pointOfContact: meta.pointOfContact,
                 specialInterests: meta.specialInterests,
                 interests: meta.interests,
                 customInterests: meta.customInterests,
@@ -3266,6 +3280,7 @@ app.post('/api/retention-reports/update', async (req, res) => {
             photoAlbumUrl,
             staffNotes,
             minor,
+            pointOfContact,
             specialInterests,
             logOutreach,
             outreachChannel,
@@ -3391,6 +3406,19 @@ app.post('/api/retention-reports/update', async (req, res) => {
             const normMinor = minor === '' || minor === null ? '' : normalizeMinorStatus(minor);
             accountCustomFields.push(buildOptionFieldPatch(meta.minor, normMinor, 'Minor'));
             updatedFields.minor = normMinor;
+        }
+
+        // 6b. Point of Contact (Radio custom field for assigned staff member)
+        if (pointOfContact !== undefined) {
+            const cleanPoc = pointOfContact === '' || pointOfContact === null ? '' : String(pointOfContact).trim();
+            let pocMeta = meta.pointOfContact;
+            if (!pocMeta || (cleanPoc && !pocMeta.optionsByName[cleanPoc.toLowerCase()])) {
+                const refreshed = await getRetentionFieldMeta(true);
+                pocMeta = refreshed.pointOfContact;
+            }
+            const patch = buildOptionFieldPatch(pocMeta, cleanPoc, 'Point of Contact');
+            accountCustomFields.push(patch);
+            updatedFields.pointOfContact = patch.optionValues?.[0]?.name || '';
         }
 
         // 7. Special Interests (Multi-Select Checkbox custom field)
@@ -3621,6 +3649,9 @@ app.post('/api/retention-reports/update', async (req, res) => {
             if (updatedFields.minor !== undefined) {
                 cachedRec.minor = updatedFields.minor;
             }
+            if (updatedFields.pointOfContact !== undefined) {
+                cachedRec.pointOfContact = updatedFields.pointOfContact;
+            }
             if (updatedFields.specialInterests !== undefined) {
                 cachedRec.specialInterests = updatedFields.specialInterests;
             }
@@ -3685,6 +3716,7 @@ app.post('/api/retention-reports/bulk-update', async (req, res) => {
             verified,
             funnelStage,
             minor,
+            pointOfContact,
             leadStatus,
             cooldownDays,
             clearCooldown,
@@ -3784,6 +3816,20 @@ app.post('/api/retention-reports/bulk-update', async (req, res) => {
             return res.status(404).json({ success: false, error: 'Custom field "Staff Notes" was not found in Neon One.' });
         }
 
+        // Pre-validate Point of Contact option once if included in bulk update
+        let pocPatchGlobal = null;
+        let pocCanonicalValue = undefined;
+        if (pointOfContact !== undefined) {
+            const cleanPoc = pointOfContact === '' || pointOfContact === null ? '' : String(pointOfContact).trim();
+            let pocMeta = meta.pointOfContact;
+            if (!pocMeta || (cleanPoc && !pocMeta.optionsByName[cleanPoc.toLowerCase()])) {
+                meta = await getRetentionFieldMeta(true);
+                pocMeta = meta.pointOfContact;
+            }
+            pocPatchGlobal = buildOptionFieldPatch(pocMeta, cleanPoc, 'Point of Contact');
+            pocCanonicalValue = pocPatchGlobal.optionValues?.[0]?.name || '';
+        }
+
         const updatedParticipants = [];
         const errors = [];
 
@@ -3811,6 +3857,12 @@ app.post('/api/retention-reports/bulk-update', async (req, res) => {
                 const normMinor = minor === '' || minor === null ? '' : normalizeMinorStatus(minor);
                 accountCustomFields.push(buildOptionFieldPatch(meta.minor, normMinor, 'Minor'));
                 updatedFields.minor = normMinor;
+            }
+
+            // 3b. Point of Contact
+            if (pocPatchGlobal !== null) {
+                accountCustomFields.push(pocPatchGlobal);
+                updatedFields.pointOfContact = pocCanonicalValue;
             }
 
             // 4. Lead Status & Cooldown
@@ -4002,6 +4054,9 @@ app.post('/api/retention-reports/bulk-update', async (req, res) => {
                     }
                 }
                 if (updatedFields.minor !== undefined) cachedRec.minor = updatedFields.minor;
+                if (updatedFields.pointOfContact !== undefined) {
+                    cachedRec.pointOfContact = updatedFields.pointOfContact;
+                }
                 if (updatedFields.leadStatus !== undefined) cachedRec.leadStatus = updatedFields.leadStatus;
                 if (updatedFields.outreachCooldownUntil !== undefined) {
                     cachedRec.outreachCooldownUntil = updatedFields.outreachCooldownUntil;
@@ -5788,6 +5843,7 @@ app.post('/api/staff/accounts/create', async (req, res) => {
             phone,
             verified,
             minor,
+            pointOfContact,
             funnelStage,
             interests,
             specialInterests,
@@ -5821,11 +5877,22 @@ app.post('/api/staff/accounts/create', async (req, res) => {
 
         const apiBase = getNeonApiUrl();
         const todayISO = getLocalDateString();
-        const meta = await getRetentionFieldMeta(false);
+        let meta = await getRetentionFieldMeta(false);
 
         const normVerified = normalizeVerified(verified || 'Known');
         const normMinor = normalizeMinorStatus(minor || '');
         const normFunnel = normalizeFunnelStage(funnelStage || '');
+        const rawPointOfContact = String(pointOfContact || '').trim();
+        let normPointOfContact = '';
+        if (rawPointOfContact) {
+            if (!meta.pointOfContact || !meta.pointOfContact.optionsByName[rawPointOfContact.toLowerCase()]) {
+                meta = await getRetentionFieldMeta(true);
+            }
+            const matchedPoc = meta.pointOfContact?.optionsByName?.[rawPointOfContact.toLowerCase()];
+            if (matchedPoc) {
+                normPointOfContact = matchedPoc.name;
+            }
+        }
         const starterBucks =
             initialBuddyBucks !== undefined && initialBuddyBucks !== null && !isNaN(Number(initialBuddyBucks))
                 ? Math.max(0, Math.min(999999, Math.round(Number(initialBuddyBucks))))
@@ -5846,6 +5913,7 @@ app.post('/api/staff/accounts/create', async (req, res) => {
 
         if (normVerified) addSingleOptionField(meta.verified, normVerified);
         if (normMinor) addSingleOptionField(meta.minor, normMinor);
+        if (normPointOfContact) addSingleOptionField(meta.pointOfContact, normPointOfContact);
         if (normFunnel) addSingleOptionField(meta.funnelStage, normFunnel);
 
         const cleanInterests = Array.isArray(interests)
@@ -6064,6 +6132,7 @@ app.post('/api/staff/accounts/create', async (req, res) => {
             staffNotes: cleanStaffNotes,
             pinnedNote: '',
             minor: normMinor,
+            pointOfContact: normPointOfContact,
             specialInterests: cleanSpecialInterests,
             interests: cleanInterests,
             customInterests: '',
