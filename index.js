@@ -6448,7 +6448,8 @@ function isStoreDonationSearchRow(row) {
         campId !== '1' &&
         campId !== STORE_CAMPAIGN_ID_RANKINGS &&
         campName !== 'store' &&
-        !campName.includes('store')
+        !campName.includes('store') &&
+        !campName.includes('snack shack')
     );
 
     return (
@@ -6457,11 +6458,14 @@ function isStoreDonationSearchRow(row) {
         campId === STORE_CAMPAIGN_ID_RANKINGS ||
         campName === 'store' ||
         campName.includes('store') ||
+        campName.includes('snack shack') ||
         campName.includes('wallet') ||
         campName.includes('tab') ||
         originCategory === 'store order form' ||
         originCategory.includes('store') ||
-        originDetail.includes('store')
+        originCategory.includes('snack shack') ||
+        originDetail.includes('store') ||
+        originDetail.includes('snack shack')
     );
 }
 
